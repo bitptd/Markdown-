@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E3A8A" />
+      <stop offset="55%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#0EA5E9" />
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E0F2FE" />
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bgGrad)" />
+  <rect x="44" y="44" width="424" height="424" rx="90" fill="none" stroke="rgba(255,255,255,0.2)" stroke-width="6" />
+  <!-- Stylized M + Down Arrow for MarkDown -->
+  <path
+    d="M112 344 V168 H154 L214 252 L274 168 H316 V344 H274 V234 L214 316 L154 234 V344 Z"
+    fill="url(#accentGrad)"
+  />
+  <path
+    d="M372 174 V290 L338 256 L316 278 L390 352 L464 278 L442 256 L408 290 V174 Z"
+    fill="#38BDF8"
+    transform="translate(-30, 0)"
+  />
+</svg>

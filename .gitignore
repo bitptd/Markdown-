@@ -1,0 +1,21 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Unused mobile/store generated icons
+src-tauri/icons/android/
+src-tauri/icons/ios/
+src-tauri/icons/Square*.png
+src-tauri/icons/StoreLogo.png
+
+# Local test fixtures & exported PDFs
+markdown-compatibility-test-main/
+test_result*.pdf
+*.pdf
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
