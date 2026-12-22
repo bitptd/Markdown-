@@ -757,16 +757,17 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleCloseSearch = () => {
+  const handleCloseSearch = useCallback(() => {
     setSearchOpen(false);
+    setSearchSummary({ activeIndex: -1, total: 0 });
+    wysiwygRef.current?.clearSearch();
+    sourceRef.current?.clearSearch();
     if (activeTab?.mode === "wysiwyg") {
-      wysiwygRef.current?.clearSearch();
       wysiwygRef.current?.focus();
     } else {
-      sourceRef.current?.clearSearch();
       sourceRef.current?.focus();
     }
-  };
+  }, [activeTab?.mode]);
 
   const handleJumpToOutline = (item: OutlineItem) => {
     if (activeTab?.mode === "wysiwyg") {
@@ -787,6 +788,15 @@ export const App: React.FC = () => {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Press Esc anywhere to clear active search highlights (from Ctrl+F or Workspace Search)
+      if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (searchOpen || searchSummary.total > 0) {
+          e.preventDefault();
+          handleCloseSearch();
+        }
+        return;
+      }
+
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
 
@@ -825,7 +835,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleToggleMode, handleSaveTab, activeTab]);
+  }, [handleToggleMode, handleSaveTab, handleCloseSearch, activeTab, searchOpen, searchSummary.total]);
 
   // Resizable sidebar drag handler
   const startSidebarResize = (e: React.MouseEvent) => {

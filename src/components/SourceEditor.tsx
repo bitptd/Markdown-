@@ -517,7 +517,12 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
           if (!view) return;
           const empty = new SearchQuery({ search: "" });
           currentQueryRef.current = empty;
-          view.dispatch({ effects: setSearchQuery.of(empty) });
+          const mainSel = view.state.selection.main;
+          view.dispatch({
+            effects: setSearchQuery.of(empty),
+            // Collapse match selection highlight while keeping cursor position
+            selection: mainSel.empty ? undefined : { anchor: mainSel.head },
+          });
           onSearchSummaryChange({ activeIndex: -1, total: 0 });
         },
 

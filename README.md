@@ -40,7 +40,7 @@ Windows 标准安装包仅 **~4 MB**，针对**大型 Markdown 文件**与**极�
 | 快捷键 | 功能 |
 | --- | --- |
 | `Ctrl + /` | 切换「实时排版」/「源码模式」（保持当前位置） |
-| `Ctrl + F` / `Ctrl + H` | 当前文档查找 / 替换 |
+| `Ctrl + F` / `Ctrl + H` | 当前文档查找 / 替换（按 `Esc` 取消搜索高亮） |
 | `Ctrl + Shift + F` | 工作区跨文件极速全文搜索 |
 | `Ctrl + S` / `Ctrl + Shift + S` | 保存 / 另存为 |
 | `Ctrl + N` / `Ctrl + O` | 新建 / 打开 Markdown 文档 |
@@ -51,7 +51,7 @@ Windows 标准安装包仅 **~4 MB**，针对**大型 Markdown 文件**与**极�
 
 ## 下载安装
 
-前往本仓库的 [Releases](https://github.com/bitptd/Markdown-/releases) 页面下载最新的 Windows 安装包（`MarkDown_0.1.0_x64-setup.exe`），双击即可完成安装，支持 `.md` / `.markdown` / `.mdown` / `.mkd` 文件双击直接关联打开。
+前往本仓库的 [Releases](https://github.com/bitptd/Markdown-/releases) 页面下载最新的 Windows 安装包（如 `MarkDown_0.1.1_x64-setup.exe`），双击即可完成安装，支持 `.md` / `.markdown` / `.mdown` / `.mkd` 文件双击直接关联打开。
 
 ---
 
@@ -72,7 +72,7 @@ npm run tauri:dev
 npm run tauri:build
 ```
 
-打包完成后，安装包位于：`src-tauri/target/release/bundle/nsis/MarkDown_0.1.0_x64-setup.exe`。
+打包完成后，安装包位于：`src-tauri/target/release/bundle/nsis/MarkDown_0.1.1_x64-setup.exe`。
 
 ---
 
