@@ -19,6 +19,11 @@ import { SearchBar } from "./components/SearchBar";
 import { StatusBar } from "./components/StatusBar";
 import { buildStandaloneHtml } from "./lib/exportHtml";
 import { preloadAllKatexFonts } from "./lib/katexFonts";
+import {
+  buildTodoChecklistSnippet,
+  buildTodoDocumentTemplate,
+  buildTodoTableSnippet,
+} from "./lib/templates";
 import { waitForAllMermaidRenders } from "./extensions/MermaidBlock";
 import { waitForAllLocalImages } from "./extensions/LocalImage";
 import { formatFileSize } from "./lib/outlineAndStats";
@@ -157,7 +162,9 @@ export const App: React.FC = () => {
   );
   const [focusMode, setFocusMode] = useState(false);
   const [typewriterMode, setTypewriterMode] = useState(false);
-  const [autoSave, setAutoSave] = useState(false);
+  const [autoSave, setAutoSave] = useState(() => {
+    return localStorage.getItem("markdown-autosave") === "true";
+  });
   const [toast, setToast] = useState<string | null>(null);
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
 
@@ -211,10 +218,10 @@ export const App: React.FC = () => {
     void preloadAllKatexFonts();
   }, []);
 
-  // Sync window title with active document
+  // Sync window title with active document (dirty dot placed after title to prevent text shifting)
   useEffect(() => {
     const title = activeTab
-      ? `${activeTab.isDirty ? "● " : ""}${activeTab.title} - MarkDown`
+      ? `${activeTab.title} - MarkDown${activeTab.isDirty ? " ●" : ""}`
       : "MarkDown";
     document.title = title;
     if (isTauriEnv()) {
@@ -460,12 +467,13 @@ export const App: React.FC = () => {
   }, []);
 
   const handleSaveTab = useCallback(
-    async (forceSaveAs = false) => {
+    async (forceSaveAs = false, silent = false) => {
       if (!activeTab) return;
       const markdown = readActiveEditorMarkdown();
       let targetPath = forceSaveAs ? null : activeTab.filePath;
 
       if (!targetPath) {
+        if (silent) return;
         if (!isTauriEnv()) {
           showToast("浏览器预览模式无法写入磁盘");
           return;
@@ -474,6 +482,7 @@ export const App: React.FC = () => {
         if (!targetPath) return;
       }
 
+      const isNewFile = !activeTab.filePath || forceSaveAs;
       try {
         const res = await writeMarkdownFile(targetPath, markdown);
         const fileName =
@@ -492,8 +501,10 @@ export const App: React.FC = () => {
               : t
           )
         );
-        showToast(`已保存 ${fileName}`);
-        if (workspacePath) void refreshTree(workspacePath);
+        if (!silent) {
+          showToast(`已保存 ${fileName}`);
+        }
+        if (workspacePath && isNewFile) void refreshTree(workspacePath);
       } catch (err) {
         showToast(`保存失败: ${String(err)}`);
       }
@@ -501,14 +512,24 @@ export const App: React.FC = () => {
     [activeTab, readActiveEditorMarkdown, workspacePath, refreshTree, showToast]
   );
 
-  // Debounced auto-save when enabled
+  // Debounced silent auto-save when enabled
   const scheduleAutoSave = useCallback(() => {
     if (!autoSave || !activeTab?.filePath) return;
     if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
     autoSaveTimerRef.current = window.setTimeout(() => {
-      void handleSaveTab(false);
-    }, 1500);
+      void handleSaveTab(false, true);
+    }, 1200);
   }, [autoSave, activeTab?.filePath, handleSaveTab]);
+
+  // Clear pending auto-save timer when switching active tab
+  useEffect(() => {
+    return () => {
+      if (autoSaveTimerRef.current) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [activeTab?.id]);
 
   const handleEditorDirty = useCallback(() => {
     if (!activeTab) return;
@@ -785,6 +806,53 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleTemplateAction = (
+    kind:
+      | "new-todo-doc"
+      | "insert-todo-table"
+      | "insert-todo-list"
+      | "insert-priority"
+      | "insert-ddl"
+  ) => {
+    if (kind === "new-todo-doc") {
+      flushActiveTabContent();
+      const content = buildTodoDocumentTemplate();
+      const today = new Date();
+      const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+      const newTab: DocumentTab = {
+        id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: `待办事项-${dateStr}.md`,
+        filePath: null,
+        content,
+        isDirty: true,
+        mode: "wysiwyg",
+        isLargeFile: false,
+        sizeBytes: new Blob([content]).size,
+        lineCount: content.split("\n").length,
+        revision: 1,
+      };
+      setTabs((prev) => [...prev, newTab]);
+      setActiveTabId(newTab.id);
+      showToast("已新建待办事项模板（含 DDL 与优先级）");
+      return;
+    }
+
+    const today = new Date();
+    const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    let snippet = "";
+    if (kind === "insert-todo-table") snippet = buildTodoTableSnippet();
+    else if (kind === "insert-todo-list") snippet = buildTodoChecklistSnippet();
+    else if (kind === "insert-priority") snippet = "[P1] ";
+    else if (kind === "insert-ddl") snippet = `@ddl(${todayStr}) `;
+
+    if (!snippet) return;
+    if (activeTab?.mode === "wysiwyg") {
+      wysiwygRef.current?.insertMarkdownSnippet(snippet);
+    } else {
+      sourceRef.current?.insertMarkdownSnippet(snippet);
+    }
+  };
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -870,6 +938,7 @@ export const App: React.FC = () => {
         onToggleMode={handleToggleMode}
         onFormatAction={handleFormatAction}
         onInsertImage={() => void handleInsertImage()}
+        onTemplateAction={handleTemplateAction}
         onOpenFind={() => {
           setSearchOpen(true);
           setShowReplace(false);
@@ -1007,6 +1076,7 @@ export const App: React.FC = () => {
         onToggleAutoSave={() => {
           setAutoSave((v) => {
             const next = !v;
+            localStorage.setItem("markdown-autosave", String(next));
             showToast(next ? "已开启自动保存" : "已关闭自动保存");
             return next;
           });

@@ -31,8 +31,8 @@ export const TabBar: React.FC<TabBarProps> = ({
               onClick={() => onSelectTab(tab.id)}
               title={tab.filePath || tab.title}
             >
-              {tab.isDirty && <span className="tab-dirty-dot" title="未保存" />}
               <span className="tab-title">{tab.title}</span>
+              {tab.isDirty && <span className="tab-dirty-dot" title="未保存" />}
               {tab.isLargeFile && (
                 <span className="tab-large-badge" title="大文件极速模式">
                   <Zap size={10} />

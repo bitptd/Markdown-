@@ -1091,6 +1091,47 @@ function obsidianPlugin(md: MarkdownIt) {
 }
 
 /**
+ * 8b. Todo Metadata Plugin: [P0]..[P3] priority badges & @ddl(YYYY-MM-DD) due-date badges
+ */
+function todoMetaPlugin(md: MarkdownIt) {
+  md.inline.ruler.before("link", "todo_priority_badge", (state, silent) => {
+    const start = state.pos;
+    const rest = state.src.slice(start);
+    const match = /^\[(P[0-3])\](?![(\[:])/i.exec(rest);
+    if (!match) return false;
+    if (!silent) {
+      const token = state.push("todo_priority_badge", "span", 0);
+      token.content = match[1].toUpperCase();
+    }
+    state.pos = start + match[0].length;
+    return true;
+  });
+
+  md.inline.ruler.before("link", "todo_ddl_badge", (state, silent) => {
+    const start = state.pos;
+    const rest = state.src.slice(start);
+    const match = /^@ddl\((\d{4}-\d{2}-\d{2})\)/i.exec(rest);
+    if (!match) return false;
+    if (!silent) {
+      const token = state.push("todo_ddl_badge", "span", 0);
+      token.content = match[1];
+    }
+    state.pos = start + match[0].length;
+    return true;
+  });
+
+  md.renderer.rules.todo_priority_badge = (tokens, idx) => {
+    const level = tokens[idx].content;
+    return `<span data-type="priority-badge" data-level="${escapeHtmlAttr(level)}"></span>`;
+  };
+
+  md.renderer.rules.todo_ddl_badge = (tokens, idx) => {
+    const date = tokens[idx].content;
+    return `<span data-type="ddl-badge" data-date="${escapeHtmlAttr(date)}"></span>`;
+  };
+}
+
+/**
  * 9. GitHub & Obsidian Callouts (> [!NOTE], > [!WARNING] Title, > [!TIP]-, > [!QUESTION]+)
  */
 function calloutPlugin(md: MarkdownIt) {
@@ -1255,6 +1296,7 @@ function createMarkdownParser(): MarkdownIt {
   md.use(footnotePlugin);
   md.use(defListPlugin);
   md.use(obsidianPlugin);
+  md.use(todoMetaPlugin);
   md.use(calloutPlugin);
   md.use(tiptapTaskListPlugin);
 

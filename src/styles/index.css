@@ -300,6 +300,14 @@ body,
   box-shadow: var(--shadow);
   z-index: 100;
 }
+.dropdown-menu.wide {
+  min-width: 220px;
+}
+.dropdown-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 5px 4px;
+}
 
 .dropdown-header {
   padding: 4px 8px 6px;
@@ -902,6 +910,179 @@ body,
 /* =========================================================
    WYSIWYG Editor Typography (Typora-inspired + Large-doc perf)
    ========================================================= */
+.wysiwyg-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Contextual Excel-like Table Action Bar */
+.table-context-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  flex-shrink: 0;
+  z-index: 15;
+}
+.table-bar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.table-bar-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 2px;
+}
+.table-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.table-bar-btn.icon-only {
+  padding: 0 6px;
+}
+.table-bar-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.table-bar-btn.danger:hover {
+  border-color: #ef4444;
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.1);
+}
+.table-bar-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Priority & DDL Interactive Badges (Todo Template) */
+.priority-badge-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  margin: 0 2px;
+  border-radius: 999px;
+  font-size: 0.8em;
+  font-weight: 600;
+  vertical-align: baseline;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.1s, opacity 0.12s;
+}
+.priority-badge-node:hover {
+  opacity: 0.88;
+}
+.priority-badge-node.priority-p0 {
+  background: rgba(220, 38, 38, 0.14);
+  color: #dc2626;
+  border: 1px solid rgba(220, 38, 38, 0.28);
+}
+.priority-badge-node.priority-p1 {
+  background: rgba(234, 88, 12, 0.14);
+  color: #ea580c;
+  border: 1px solid rgba(234, 88, 12, 0.28);
+}
+.priority-badge-node.priority-p2 {
+  background: rgba(37, 99, 235, 0.13);
+  color: #2563eb;
+  border: 1px solid rgba(37, 99, 235, 0.26);
+}
+.priority-badge-node.priority-p3 {
+  background: rgba(100, 116, 139, 0.14);
+  color: #64748b;
+  border: 1px solid rgba(100, 116, 139, 0.26);
+}
+:root[data-theme="night"] .priority-badge-node.priority-p0 {
+  color: #f87171;
+}
+:root[data-theme="night"] .priority-badge-node.priority-p1 {
+  color: #fb923c;
+}
+:root[data-theme="night"] .priority-badge-node.priority-p2 {
+  color: #60a5fa;
+}
+:root[data-theme="night"] .priority-badge-node.priority-p3 {
+  color: #94a3b8;
+}
+
+.ddl-badge-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  margin: 0 2px;
+  border-radius: 5px;
+  font-family: "Cascadia Code", Consolas, "PingFang SC", sans-serif;
+  font-size: 0.8em;
+  font-weight: 500;
+  vertical-align: baseline;
+  cursor: pointer;
+  user-select: none;
+}
+.ddl-badge-node.ddl-normal {
+  background: var(--surface);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.ddl-badge-node.ddl-soon {
+  background: rgba(234, 88, 12, 0.12);
+  color: #c2410c;
+  border: 1px solid rgba(234, 88, 12, 0.25);
+}
+.ddl-badge-node.ddl-today {
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  font-weight: 600;
+}
+.ddl-badge-node.ddl-overdue {
+  background: rgba(220, 38, 38, 0.14);
+  color: #dc2626;
+  border: 1px solid rgba(220, 38, 38, 0.3);
+  font-weight: 600;
+}
+:root[data-theme="night"] .ddl-badge-node.ddl-soon {
+  color: #fb923c;
+}
+:root[data-theme="night"] .ddl-badge-node.ddl-today {
+  color: #fbbf24;
+}
+:root[data-theme="night"] .ddl-badge-node.ddl-overdue {
+  color: #f87171;
+}
+.ddl-date-input {
+  border: none;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 12px;
+  padding: 0;
+}
+
 .editor-scroll-container {
   flex: 1;
   overflow-y: auto;
@@ -2120,7 +2301,8 @@ html.is-printing .tiptap-editor-root > * {
   .html-comment-inline-hidden,
   .md-syntax-delim,
   .md-syntax-heading-prefix,
-  .image-resize-panel {
+  .image-resize-panel,
+  .table-context-bar {
     display: none !important;
   }
 

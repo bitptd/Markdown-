@@ -3,7 +3,20 @@ import React, {
   useEffect,
   useImperativeHandle,
   useRef,
+  useState,
 } from "react";
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  ArrowDownToLine,
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  ArrowUpToLine,
+  Columns3,
+  Rows3,
+  Trash2,
+} from "lucide-react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Table from "@tiptap/extension-table";
@@ -51,7 +64,9 @@ import {
 import {
   TableCellAligned,
   TableHeaderAligned,
+  TableExcelNavigation,
 } from "../extensions/TableAligned";
+import { PriorityBadge, DdlBadge } from "../extensions/TodoMeta";
 import { markdownToTiptapHtml } from "../lib/markdownParser";
 import {
   findProseMirrorBlockForLine,
@@ -91,6 +106,7 @@ export interface WysiwygEditorHandle {
   replaceAll: (replacement: string) => SearchMatchSummary;
   clearSearch: () => void;
   insertImage: (mdSrc: string, alt?: string) => void;
+  insertMarkdownSnippet: (markdown: string) => void;
   runAction: (action: string, payload?: unknown) => void;
   focus: () => void;
 }
@@ -138,16 +154,179 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
     ref
   ) => {
     const scrollContainerRef = useRef<HTMLDivElement>(null);
+    const [inTable, setInTable] = useState(false);
     const suppressUpdateRef = useRef(false);
     const debounceTimerRef = useRef<number | null>(null);
     const typewriterModeRef = useRef(typewriterMode);
     const docPathRef = useRef(docPath);
+    const handleImageBlobRef = useRef<
+      (blob: Blob, extHint?: string) => Promise<void>
+    >(async () => {});
 
     typewriterModeRef.current = typewriterMode;
     docPathRef.current = docPath;
     setActiveDocPath(docPath);
 
-    const handleImageBlob = async (blob: Blob, extHint = "png") => {
+    // Keep extensions & editorProps referentially stable forever so React re-renders
+    // (auto-save, stats, toast, theme) NEVER call editor.setOptions() and wipe ProseMirror Undo history!
+    const extensions = React.useMemo(
+      () => [
+        StarterKit.configure({
+          codeBlock: false,
+          heading: { levels: [1, 2, 3, 4, 5, 6] },
+        }),
+        CodeBlockEnhanced.configure({
+          lowlight,
+          defaultLanguage: null,
+        }),
+        Table.configure({ resizable: true }),
+        TableRow,
+        TableHeaderAligned,
+        TableCellAligned,
+        TableExcelNavigation,
+        TaskList,
+        TaskItem.configure({ nested: true }),
+        Link.configure({
+          openOnClick: false,
+          autolink: true,
+        }),
+        LocalImage.configure({
+          inline: false,
+          allowBase64: true,
+        }),
+        HighlightEnhanced.configure({ multicolor: false }),
+        SubscriptMark,
+        SuperscriptMark,
+        KbdMark,
+        PriorityBadge,
+        DdlBadge,
+        Typography,
+        Placeholder.configure({
+          placeholder:
+            "开始输入 Markdown，例如输入 # 标题、**粗体**、$公式$ 或 ```mermaid ...",
+        }),
+        FrontMatter,
+        CalloutBlock,
+        DetailsBlock,
+        FootnoteRef,
+        FootnoteDef,
+        DefinitionList,
+        DefinitionTerm,
+        DefinitionDesc,
+        WikiLink,
+        ObsidianTag,
+        BlockId,
+        HtmlComment,
+        HtmlCommentInline,
+        MathInline,
+        MathBlock,
+        MermaidBlock,
+        SearchHighlight,
+        FocusMode,
+        LiveSyntaxReveal,
+      ],
+      []
+    );
+
+    const editorProps = React.useMemo(
+      () => ({
+        attributes: {
+          class: "markdown-body tiptap-editor-root",
+          spellcheck: "false",
+        },
+        handlePaste: (_view: unknown, event: ClipboardEvent) => {
+          const items = event.clipboardData?.items;
+          if (!items) return false;
+          for (const item of Array.from(items)) {
+            if (item.type.startsWith("image/")) {
+              const file = item.getAsFile();
+              if (file) {
+                event.preventDefault();
+                const ext =
+                  item.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+                void handleImageBlobRef.current(file, ext);
+                return true;
+              }
+            }
+          }
+          return false;
+        },
+        handleDrop: (_view: unknown, event: DragEvent) => {
+          const files = event.dataTransfer?.files;
+          if (!files || files.length === 0) return false;
+          const imgFiles = Array.from(files).filter((f) =>
+            f.type.startsWith("image/")
+          );
+          if (imgFiles.length === 0) return false;
+          event.preventDefault();
+          for (const f of imgFiles) {
+            const ext =
+              f.name.split(".").pop() || f.type.split("/")[1] || "png";
+            void handleImageBlobRef.current(f, ext);
+          }
+          return true;
+        },
+      }),
+      []
+    );
+
+    const editor = useEditor(
+      {
+        extensions,
+        content: "",
+        editorProps,
+        onUpdate: ({ editor: ed, transaction }) => {
+          if (suppressUpdateRef.current) return;
+          // Moving cursor in/out of live syntax marks must NOT mark file dirty
+          if (transaction.getMeta("liveSyntaxSync")) return;
+          onDirty();
+
+          // Debounced lightweight outline & stats computation (zero Markdown serialization!)
+          if (debounceTimerRef.current) {
+            window.clearTimeout(debounceTimerRef.current);
+          }
+          debounceTimerRef.current = window.setTimeout(() => {
+            onOutlineChange(extractOutlineFromProseMirror(ed.state.doc));
+            const plain = ed.state.doc.textBetween(
+              0,
+              ed.state.doc.content.size,
+              "\n",
+              " "
+            );
+            onStatsChange(computeDocStats(plain));
+
+            const ps = searchHighlightPluginKey.getState(ed.state);
+            if (ps && ps.query) {
+              onSearchSummaryChange({
+                activeIndex: ps.activeIndex,
+                total: ps.matches.length,
+              });
+            }
+          }, 280);
+        },
+        onSelectionUpdate: ({ editor: ed }) => {
+          const nextInTable = ed.isActive("table");
+          setInTable((prev) => (prev === nextInTable ? prev : nextInTable));
+
+          if (!typewriterModeRef.current || !scrollContainerRef.current) return;
+          try {
+            const { from } = ed.state.selection;
+            const coords = ed.view.coordsAtPos(from);
+            const scroller = scrollContainerRef.current;
+            const rect = scroller.getBoundingClientRect();
+            const targetOffset = coords.top - rect.top - rect.height * 0.45;
+            if (Math.abs(targetOffset) > 16) {
+              scroller.scrollBy({ top: targetOffset, behavior: "smooth" });
+            }
+          } catch {
+            // ignore edge cursor states
+          }
+        },
+      },
+      []
+    );
+
+    handleImageBlobRef.current = async (blob: Blob, extHint = "png") => {
       if (!editor) return;
       try {
         const b64 = await fileToBase64(blob);
@@ -184,136 +363,6 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
         onToast(`图片保存失败: ${String(err)}`);
       }
     };
-
-    const editor = useEditor({
-      extensions: [
-        StarterKit.configure({
-          codeBlock: false,
-          heading: { levels: [1, 2, 3, 4, 5, 6] },
-        }),
-        CodeBlockEnhanced.configure({
-          lowlight,
-          defaultLanguage: null,
-        }),
-        Table.configure({ resizable: true }),
-        TableRow,
-        TableHeaderAligned,
-        TableCellAligned,
-        TaskList,
-        TaskItem.configure({ nested: true }),
-        Link.configure({
-          openOnClick: false,
-          autolink: true,
-        }),
-        LocalImage.configure({
-          inline: false,
-          allowBase64: true,
-        }),
-        HighlightEnhanced.configure({ multicolor: false }),
-        SubscriptMark,
-        SuperscriptMark,
-        KbdMark,
-        Typography,
-        Placeholder.configure({
-          placeholder: "开始输入 Markdown，例如输入 # 标题、**粗体**、$公式$ 或 ```mermaid ...",
-        }),
-        FrontMatter,
-        CalloutBlock,
-        DetailsBlock,
-        FootnoteRef,
-        FootnoteDef,
-        DefinitionList,
-        DefinitionTerm,
-        DefinitionDesc,
-        WikiLink,
-        ObsidianTag,
-        BlockId,
-        HtmlComment,
-        HtmlCommentInline,
-        MathInline,
-        MathBlock,
-        MermaidBlock,
-        SearchHighlight,
-        FocusMode,
-        LiveSyntaxReveal,
-      ],
-      content: markdownToTiptapHtml(initialContent),
-      editorProps: {
-        attributes: {
-          class: "markdown-body tiptap-editor-root",
-          spellcheck: "false",
-        },
-        handlePaste: (_view, event) => {
-          const items = event.clipboardData?.items;
-          if (!items) return false;
-          for (const item of Array.from(items)) {
-            if (item.type.startsWith("image/")) {
-              const file = item.getAsFile();
-              if (file) {
-                event.preventDefault();
-                const ext = item.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
-                void handleImageBlob(file, ext);
-                return true;
-              }
-            }
-          }
-          return false;
-        },
-        handleDrop: (_view, event) => {
-          const files = event.dataTransfer?.files;
-          if (!files || files.length === 0) return false;
-          const imgFiles = Array.from(files).filter((f) =>
-            f.type.startsWith("image/")
-          );
-          if (imgFiles.length === 0) return false;
-          event.preventDefault();
-          for (const f of imgFiles) {
-            const ext = f.name.split(".").pop() || f.type.split("/")[1] || "png";
-            void handleImageBlob(f, ext);
-          }
-          return true;
-        },
-      },
-      onUpdate: ({ editor: ed, transaction }) => {
-        if (suppressUpdateRef.current) return;
-        // Moving cursor in/out of live syntax marks must NOT mark file dirty
-        if (transaction.getMeta("liveSyntaxSync")) return;
-        onDirty();
-
-        // Debounced lightweight outline & stats computation (zero Markdown serialization!)
-        if (debounceTimerRef.current) {
-          window.clearTimeout(debounceTimerRef.current);
-        }
-        debounceTimerRef.current = window.setTimeout(() => {
-          onOutlineChange(extractOutlineFromProseMirror(ed.state.doc));
-          const plain = ed.state.doc.textBetween(0, ed.state.doc.content.size, "\n", " ");
-          onStatsChange(computeDocStats(plain));
-
-          const ps = searchHighlightPluginKey.getState(ed.state);
-          if (ps && ps.query) {
-            onSearchSummaryChange({
-              activeIndex: ps.activeIndex,
-              total: ps.matches.length,
-            });
-          }
-        }, 280);
-      },
-      onSelectionUpdate: ({ editor: ed }) => {
-        if (!typewriterModeRef.current || !scrollContainerRef.current) return;
-        try {
-          const { from } = ed.state.selection;
-          const coords = ed.view.coordsAtPos(from);
-          const scroller = scrollContainerRef.current;
-          const rect = scroller.getBoundingClientRect();
-          const targetOffset = coords.top - rect.top - rect.height * 0.45;
-          if (Math.abs(targetOffset) > 16) {
-            scroller.scrollBy({ top: targetOffset, behavior: "smooth" });
-          }
-        } catch {
-          // ignore edge cursor states
-        }
-      },
-    });
 
     // Reload editor content when switching tabs or external file reload
     useEffect(() => {
@@ -631,6 +680,12 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
             .run();
         },
 
+        insertMarkdownSnippet: (markdown: string) => {
+          if (!editor) return;
+          const html = markdownToTiptapHtml(markdown);
+          editor.chain().focus().insertContent(html).run();
+        },
+
         runAction: (action: string, payload?: unknown) => {
           if (!editor) return;
           const chain = editor.chain().focus();
@@ -721,14 +776,140 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
     );
 
     return (
-      <div
-        ref={scrollContainerRef}
-        className={`editor-scroll-container ${focusMode ? "focus-mode-active" : ""} ${
-          typewriterMode ? "typewriter-mode-active" : ""
-        }`}
-      >
-        <div className="editor-page-canvas">
-          <EditorContent editor={editor} />
+      <div className="wysiwyg-shell">
+        {inTable && editor && (
+          <div className="table-context-bar" role="toolbar" aria-label="表格操作栏">
+            <div className="table-bar-group">
+              <button
+                type="button"
+                className="table-bar-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor.chain().focus().addRowBefore().run()}
+                title="在当前行上方插入一行"
+              >
+                <ArrowUpToLine size={13} />
+                <span>上方加行</span>
+              </button>
+              <button
+                type="button"
+                className="table-bar-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor.chain().focus().addRowAfter().run()}
+                title="在当前行下方插入一行"
+              >
+                <ArrowDownToLine size={13} />
+                <span>下方加行</span>
+              </button>
+              <button
+                type="button"
+                className="table-bar-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor.chain().focus().addColumnBefore().run()}
+                title="在当前列左侧插入一列"
+              >
+                <ArrowLeftToLine size={13} />
+                <span>左侧加列</span>
+              </button>
+              <button
+                type="button"
+                className="table-bar-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor.chain().focus().addColumnAfter().run()}
+                title="在当前列右侧插入一列"
+              >
+                <ArrowRightToLine size={13} />
+                <span>右侧加列</span>
+              </button>
+            </div>
+
+            <div className="table-bar-divider" />
+
+            <div className="table-bar-group">
+              <button
+                type="button"
+                className="table-bar-btn icon-only"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  editor.chain().focus().setColumnTextAlign("left").run()
+                }
+                title="当前列左对齐"
+              >
+                <AlignLeft size={13} />
+              </button>
+              <button
+                type="button"
+                className="table-bar-btn icon-only"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  editor.chain().focus().setColumnTextAlign("center").run()
+                }
+                title="当前列居中对齐"
+              >
+                <AlignCenter size={13} />
+              </button>
+              <button
+                type="button"
+                className="table-bar-btn icon-only"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  editor.chain().focus().setColumnTextAlign("right").run()
+                }
+                title="当前列右对齐"
+              >
+                <AlignRight size={13} />
+              </button>
+            </div>
+
+            <div className="table-bar-divider" />
+
+            <div className="table-bar-group">
+              <button
+                type="button"
+                className="table-bar-btn danger"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor.chain().focus().deleteRow().run()}
+                title="删除当前行"
+              >
+                <Rows3 size={13} />
+                <span>删行</span>
+              </button>
+              <button
+                type="button"
+                className="table-bar-btn danger"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor.chain().focus().deleteColumn().run()}
+                title="删除当前列"
+              >
+                <Columns3 size={13} />
+                <span>删列</span>
+              </button>
+              <button
+                type="button"
+                className="table-bar-btn danger"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor.chain().focus().deleteTable().run()}
+                title="删除整个表格"
+              >
+                <Trash2 size={13} />
+                <span>删表</span>
+              </button>
+            </div>
+
+            <span className="table-bar-hint">
+              Enter 下一行 · Shift+Enter 换行 · Tab 右移 · 方向键可移出表格
+            </span>
+          </div>
+        )}
+
+        <div
+          ref={scrollContainerRef}
+          className={`editor-scroll-container ${focusMode ? "focus-mode-active" : ""} ${
+            typewriterMode ? "typewriter-mode-active" : ""
+          }`}
+        >
+          <div className="editor-page-canvas">
+            <EditorContent editor={editor} />
+          </div>
         </div>
       </div>
     );

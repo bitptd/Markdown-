@@ -59,6 +59,7 @@ export interface SourceEditorHandle {
   replaceAll: (replacement: string) => SearchMatchSummary;
   clearSearch: () => void;
   insertImage: (mdSrc: string, alt?: string) => void;
+  insertMarkdownSnippet: (markdown: string) => void;
   runAction: (action: string, payload?: unknown) => void;
   focus: () => void;
 }
@@ -139,9 +140,25 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
     const currentQueryRef = useRef<SearchQuery | null>(null);
     const docPathRef = useRef(docPath);
     const typewriterRef = useRef(typewriterMode);
+    const callbacksRef = useRef({
+      onDirty,
+      onOutlineChange,
+      onStatsChange,
+      onSearchSummaryChange,
+      onCursorLineChange,
+      onToast,
+    });
 
     docPathRef.current = docPath;
     typewriterRef.current = typewriterMode;
+    callbacksRef.current = {
+      onDirty,
+      onOutlineChange,
+      onStatsChange,
+      onSearchSummaryChange,
+      onCursorLineChange,
+      onToast,
+    };
 
     useEffect(() => {
       if (!hostRef.current) return;
@@ -150,7 +167,7 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
         if (update.selectionSet) {
           const head = update.state.selection.main.head;
           const line = update.state.doc.lineAt(head);
-          onCursorLineChange(line.number, head - line.from + 1);
+          callbacksRef.current.onCursorLineChange(line.number, head - line.from + 1);
 
           if (typewriterRef.current) {
             update.view.dispatch({
@@ -160,14 +177,14 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
         }
 
         if (update.docChanged && !suppressRef.current) {
-          onDirty();
+          callbacksRef.current.onDirty();
           if (debounceRef.current) window.clearTimeout(debounceRef.current);
           debounceRef.current = window.setTimeout(() => {
             const text = update.state.doc.toString();
-            onOutlineChange(extractOutlineFromMarkdown(text));
-            onStatsChange(computeDocStats(text));
+            callbacksRef.current.onOutlineChange(extractOutlineFromMarkdown(text));
+            callbacksRef.current.onStatsChange(computeDocStats(text));
             if (currentQueryRef.current?.search) {
-              onSearchSummaryChange(
+              callbacksRef.current.onSearchSummaryChange(
                 countMatchesInState(update.state, currentQueryRef.current)
               );
             }
@@ -528,6 +545,10 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
 
         insertImage: (mdSrc: string, alt = "image") => {
           insertAtCursor(`![${alt}](${mdSrc})`);
+        },
+
+        insertMarkdownSnippet: (snippet: string) => {
+          insertAtCursor(`\n${snippet}\n`);
         },
 
         runAction: (action: string, payload?: unknown) => {

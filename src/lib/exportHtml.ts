@@ -144,6 +144,22 @@ export async function buildStandaloneHtml(params: {
     el.className = "block-id-export";
     el.textContent = `^${id}`;
   });
+  container.querySelectorAll('[data-type="priority-badge"]').forEach((el) => {
+    const level = (el.getAttribute("data-level") || "P1").toUpperCase();
+    const labelMap: Record<string, string> = {
+      P0: "P0 紧急",
+      P1: "P1 高",
+      P2: "P2 中",
+      P3: "P3 低",
+    };
+    el.className = `priority-export priority-${level.toLowerCase()}`;
+    el.textContent = labelMap[level] || level;
+  });
+  container.querySelectorAll('[data-type="ddl-badge"]').forEach((el) => {
+    const date = el.getAttribute("data-date") || "";
+    el.className = "ddl-export";
+    el.textContent = `DDL ${date}`;
+  });
 
   // Render inline KaTeX
   container.querySelectorAll('[data-type="math-inline"]').forEach((el) => {
@@ -328,6 +344,12 @@ export async function buildStandaloneHtml(params: {
   .footnote-def-export { font-size: 0.92em; padding: 6px 10px; border-left: 3px solid ${v.border}; background: ${v.codeBg}; margin: 0.5em 0; }
   .wiki-export, .tag-export { background: rgba(9, 105, 218, 0.12); color: ${v.accent}; padding: 1px 6px; border-radius: 5px; font-size: 0.9em; }
   .block-id-export { font-family: Consolas, monospace; font-size: 0.78em; color: ${v.muted}; }
+  .priority-export { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 0.8em; font-weight: 600; }
+  .priority-p0 { background: rgba(220, 38, 38, 0.14); color: #dc2626; }
+  .priority-p1 { background: rgba(234, 88, 12, 0.14); color: #ea580c; }
+  .priority-p2 { background: rgba(37, 99, 235, 0.14); color: #2563eb; }
+  .priority-p3 { background: rgba(100, 116, 139, 0.15); color: #64748b; }
+  .ddl-export { display: inline-block; padding: 1px 7px; border-radius: 5px; font-size: 0.82em; background: rgba(9, 105, 218, 0.1); color: ${v.accent}; font-family: Consolas, monospace; }
   table { border-collapse: collapse; width: 100%; margin: 1.2em 0; }
   th, td { border: 1px solid ${v.border}; padding: 8px 12px; }
   th { background: ${v.codeBg}; font-weight: 600; }

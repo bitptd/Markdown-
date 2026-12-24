@@ -427,6 +427,10 @@ function serializeInline(node: ProseMirrorNode): string {
       out += `#${String(child.attrs.tag || "")}`;
     } else if (child.type.name === "blockId") {
       out += `^${String(child.attrs.id || "")}`;
+    } else if (child.type.name === "priorityBadge") {
+      out += `[${String(child.attrs.level || "P1").toUpperCase()}]`;
+    } else if (child.type.name === "ddlBadge") {
+      out += `@ddl(${String(child.attrs.date || "")})`;
     } else if (child.type.name === "htmlCommentInline") {
       const syntax = String(child.attrs.syntax || "html");
       const comment = String(child.attrs.comment || "");

@@ -23,6 +23,7 @@ Windows 标准安装包仅 **~4 MB**，针对**大型 Markdown 文件**与**极�
 - **数学公式（KaTeX）**：支持 `$...$`、`$$...$$`、`\(...\)`、`\[...\]`、GitHub `` $`...`$ `` 与 ` ```math ` 代码块，内置全字体预加载与货币 `$5` 防误判保护，点击即可就地编辑。
 - **Mermaid 图表**：支持流程图、时序图、饼图、类图、状态图、甘特图、ER 图实时渲染与深浅主题自动适配，双击可编辑源码。
 - **扩展语法**：YAML Front Matter 卡片、GitHub / Obsidian Callout 提示块（支持折叠/展开状态）、脚注（含多段落缩进定义）、定义列表（`<dl>`）、嵌套任务列表、表格列对齐与 `<br>` 换行、下标 `H~2~O`、上标 `x^2^`、高亮 `==...==`。
+- **表格增强与待办模版**：所见即所得表格支持类 Excel 快捷键导航（`Enter` 换行/自动增行、`Tab` 切列、方向键跨格与自由跳出）与顶部上下文增删行列/列对齐工具条；内置「待办事项」模版，支持交互式优先级徽章（`[P0]`–`[P3]` 点击切换）与智能倒计时截止日期（`@ddl(YYYY-MM-DD)` 点击选日期）。
 - **Obsidian 语法兼容**：支持 `![[本地图片]]` 嵌入、`[[Wiki 双链]]`、`#行内标签`、`^块ID` 与 `%%注释%%` 隐藏保留。
 - **安全原生 HTML**：支持 `<details><summary>` 折叠块、`<kbd>`、`<mark>`、`<img>`、`<table>`、`<br>`，同时自动拦截 `<script>` 等不安全脚本，隐藏 `<!-- 注释 -->` 并在源码中无损保留。
 
@@ -51,7 +52,7 @@ Windows 标准安装包仅 **~4 MB**，针对**大型 Markdown 文件**与**极�
 
 ## 下载安装
 
-前往本仓库的 [Releases](https://github.com/bitptd/Markdown-/releases) 页面下载最新的 Windows 安装包（如 `MarkDown_0.1.1_x64-setup.exe`），双击即可完成安装，支持 `.md` / `.markdown` / `.mdown` / `.mkd` 文件双击直接关联打开。
+前往本仓库的 [Releases](https://github.com/bitptd/Markdown-/releases) 页面下载最新的 Windows 安装包（如 `MarkDown_0.2.0_x64-setup.exe`），双击即可完成安装，支持 `.md` / `.markdown` / `.mdown` / `.mkd` 文件双击直接关联打开。
 
 ---
 
@@ -72,7 +73,7 @@ npm run tauri:dev
 npm run tauri:build
 ```
 
-打包完成后，安装包位于：`src-tauri/target/release/bundle/nsis/MarkDown_0.1.1_x64-setup.exe`。
+打包完成后，安装包位于：`src-tauri/target/release/bundle/nsis/MarkDown_0.2.0_x64-setup.exe`。
 
 ---
 
