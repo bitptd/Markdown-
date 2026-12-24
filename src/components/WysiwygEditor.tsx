@@ -5,6 +5,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   AlignCenter,
   AlignLeft,
@@ -13,13 +14,15 @@ import {
   ArrowLeftToLine,
   ArrowRightToLine,
   ArrowUpToLine,
+  Check,
   Columns3,
+  FastForward,
   Rows3,
   Trash2,
+  X,
 } from "lucide-react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
-import Table from "@tiptap/extension-table";
 import TableRow from "@tiptap/extension-table-row";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
@@ -62,13 +65,21 @@ import {
   HtmlCommentInline,
 } from "../extensions/ObsidianSyntax";
 import {
+  TableAligned,
   TableCellAligned,
   TableHeaderAligned,
   TableExcelNavigation,
 } from "../extensions/TableAligned";
 import { PriorityBadge, DdlBadge } from "../extensions/TodoMeta";
 import { TodoPlannerBlock } from "../extensions/TodoPlannerBlock";
-import { TodoExtend } from "../extensions/TodoExtend";
+import {
+  TodoExtend,
+  type PullForwardPromptDetail,
+} from "../extensions/TodoExtend";
+import {
+  findPlannerNodeInDoc,
+  regeneratePlannerInEditor,
+} from "../lib/plannerEditorSync";
 import { markdownToTiptapHtml } from "../lib/markdownParser";
 import {
   findProseMirrorBlockForLine,
@@ -82,6 +93,7 @@ import {
 import { isTauriEnv, saveImageFromBase64 } from "../lib/tauriApi";
 import type { DocStats, OutlineItem, ViewAnchor } from "../types/editor";
 import { TextSelection } from "@tiptap/pm/state";
+import { CellSelection } from "@tiptap/pm/tables";
 
 const lowlight = createLowlight(common);
 
@@ -156,7 +168,23 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
     ref
   ) => {
     const scrollContainerRef = useRef<HTMLDivElement>(null);
+    const pageCanvasRef = useRef<HTMLDivElement>(null);
     const [inTable, setInTable] = useState(false);
+    const [activeTableAlign, setActiveTableAlign] = useState<
+      "left" | "center" | "right" | null
+    >(null);
+    const [cellContextMenu, setCellContextMenu] = useState<{
+      x: number;
+      y: number;
+      cellAlign: "left" | "center" | "right" | null;
+    } | null>(null);
+    const [tableBarPos, setTableBarPos] = useState<{
+      top: number;
+      centerX: number;
+    } | null>(null);
+    const activeTableElRef = useRef<HTMLElement | null>(null);
+    const [pullPrompt, setPullPrompt] =
+      useState<PullForwardPromptDetail | null>(null);
     const suppressUpdateRef = useRef(false);
     const debounceTimerRef = useRef<number | null>(null);
     const typewriterModeRef = useRef(typewriterMode);
@@ -181,7 +209,7 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
           lowlight,
           defaultLanguage: null,
         }),
-        Table.configure({ resizable: true }),
+        TableAligned.configure({ resizable: true }),
         TableRow,
         TableHeaderAligned,
         TableCellAligned,
@@ -231,6 +259,39 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
       ],
       []
     );
+
+    // Listen to dynamic schedule events (auto-delay toast & early-completion pull-forward prompt)
+    useEffect(() => {
+      const onPull = (ev: Event) => {
+        const detail = (ev as CustomEvent<PullForwardPromptDetail>).detail;
+        if (detail) setPullPrompt(detail);
+      };
+      const onNotice = (ev: Event) => {
+        const msg = (ev as CustomEvent<{ message?: string }>).detail?.message;
+        if (msg) onToast(msg);
+      };
+      window.addEventListener("markdown:planner-pull-forward", onPull);
+      window.addEventListener("markdown:planner-notice", onNotice);
+      return () => {
+        window.removeEventListener("markdown:planner-pull-forward", onPull);
+        window.removeEventListener("markdown:planner-notice", onNotice);
+      };
+    }, [onToast]);
+
+    // Clear pull-forward prompt when switching tabs
+    useEffect(() => {
+      setPullPrompt(null);
+    }, [tabId]);
+
+    const handleConfirmPullForward = () => {
+      if (!editor) return;
+      const found = findPlannerNodeInDoc(editor.state.doc);
+      setPullPrompt(null);
+      if (found) {
+        regeneratePlannerInEditor(editor, found.config);
+        onToast("⏩ 已将后续任务提前至当前时间开始");
+      }
+    };
 
     const editorProps = React.useMemo(
       () => ({
@@ -311,6 +372,18 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
         onSelectionUpdate: ({ editor: ed }) => {
           const nextInTable = ed.isActive("table");
           setInTable((prev) => (prev === nextInTable ? prev : nextInTable));
+          if (nextInTable) {
+            const tblAlign = ed.getAttributes("table")?.tableAlign || null;
+            setActiveTableAlign(
+              tblAlign === "left" ||
+                tblAlign === "center" ||
+                tblAlign === "right"
+                ? tblAlign
+                : null
+            );
+          } else {
+            setActiveTableAlign(null);
+          }
 
           if (!typewriterModeRef.current || !scrollContainerRef.current) return;
           try {
@@ -779,129 +852,185 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
       [editor, initialContent, onSearchSummaryChange]
     );
 
+    // Measure & sync floating table menu right below the active table (matching image resize panel UX)
+    useEffect(() => {
+      if (!editor || !inTable) {
+        activeTableElRef.current = null;
+        setTableBarPos(null);
+        return;
+      }
+
+      let ro: ResizeObserver | null = null;
+      let observedEl: HTMLElement | null = null;
+
+      const updateTableBarPosition = () => {
+        if (!editor.isActive("table") || !pageCanvasRef.current) {
+          setTableBarPos(null);
+          return;
+        }
+        try {
+          const { from } = editor.state.selection;
+          const domInfo = editor.view.domAtPos(from);
+          const el =
+            domInfo.node instanceof HTMLElement
+              ? domInfo.node
+              : domInfo.node.parentElement;
+          const tableWrap =
+            (el?.closest(".tableWrapper") as HTMLElement | null) ||
+            (el?.closest("table") as HTMLElement | null);
+          if (!tableWrap) {
+            setTableBarPos(null);
+            return;
+          }
+          activeTableElRef.current = tableWrap;
+
+          if (observedEl !== tableWrap) {
+            if (ro && observedEl) ro.unobserve(observedEl);
+            if (!ro && typeof ResizeObserver !== "undefined") {
+              ro = new ResizeObserver(() => {
+                requestAnimationFrame(updateTableBarPosition);
+              });
+            }
+            if (ro) ro.observe(tableWrap);
+            observedEl = tableWrap;
+          }
+
+          const canvasRect = pageCanvasRef.current.getBoundingClientRect();
+          const actualTable =
+            (tableWrap.querySelector("table") as HTMLElement | null) ||
+            tableWrap;
+          const tableRect = actualTable.getBoundingClientRect();
+          const top = Math.round(tableRect.bottom - canvasRect.top + 8);
+          const rawCenterX =
+            tableRect.left - canvasRect.left + tableRect.width / 2;
+          const halfBar = Math.min(265, canvasRect.width / 2);
+          const centerX = Math.round(
+            Math.min(
+              Math.max(halfBar, rawCenterX),
+              Math.max(halfBar, canvasRect.width - halfBar)
+            )
+          );
+          setTableBarPos((prev) =>
+            prev && prev.top === top && prev.centerX === centerX
+              ? prev
+              : { top, centerX }
+          );
+        } catch {
+          setTableBarPos(null);
+        }
+      };
+
+      const scheduleUpdate = () => requestAnimationFrame(updateTableBarPosition);
+      scheduleUpdate();
+
+      editor.on("selectionUpdate", scheduleUpdate);
+      editor.on("update", scheduleUpdate);
+      window.addEventListener("resize", scheduleUpdate);
+
+      return () => {
+        editor.off("selectionUpdate", scheduleUpdate);
+        editor.off("update", scheduleUpdate);
+        window.removeEventListener("resize", scheduleUpdate);
+        if (ro) ro.disconnect();
+      };
+    }, [editor, inTable, activeTableAlign]);
+
+    // Dismiss Excel-like table cell right-click menu on outside click, Escape, or scroll
+    useEffect(() => {
+      if (!cellContextMenu) return;
+      const close = () => setCellContextMenu(null);
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") close();
+      };
+      window.addEventListener("mousedown", close);
+      window.addEventListener("keydown", onKey);
+      window.addEventListener("scroll", close, true);
+      return () => {
+        window.removeEventListener("mousedown", close);
+        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("scroll", close, true);
+      };
+    }, [cellContextMenu]);
+
+    const handleCanvasContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!editor) return;
+      const target = e.target as HTMLElement | null;
+      const cellEl = target?.closest("td, th") as HTMLElement | null;
+      if (!cellEl || !cellEl.closest(".tiptap-editor-root")) return;
+      // Do not intercept tables inside custom interactive blocks (e.g. TodoPlannerBlock)
+      if (cellEl.closest(".todo-planner-stack")) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      // If user hasn't dragged a multi-cell selection, focus the right-clicked cell automatically
+      if (!(editor.state.selection instanceof CellSelection)) {
+        const coords = editor.view.posAtCoords({
+          left: e.clientX,
+          top: e.clientY,
+        });
+        if (coords && coords.pos >= 0) {
+          editor.commands.setTextSelection(coords.pos);
+        }
+      }
+
+      const rawAlign = (
+        cellEl.getAttribute("data-align") ||
+        cellEl.style.textAlign ||
+        window.getComputedStyle(cellEl).textAlign ||
+        ""
+      ).toLowerCase();
+      const cellAlign =
+        rawAlign === "left" || rawAlign === "start"
+          ? "left"
+          : rawAlign === "center"
+            ? "center"
+            : rawAlign === "right" || rawAlign === "end"
+              ? "right"
+              : null;
+
+      const x = Math.min(e.clientX, Math.max(12, window.innerWidth - 188));
+      const y = Math.min(e.clientY, Math.max(12, window.innerHeight - 256));
+      setCellContextMenu({ x, y, cellAlign });
+    };
+
     return (
       <div className="wysiwyg-shell">
-        {inTable && editor && (
-          <div className="table-context-bar" role="toolbar" aria-label="表格操作栏">
-            <div className="table-bar-group">
+        {pullPrompt && (
+          <div className="planner-pull-banner" role="status">
+            <div className="planner-pull-text">
+              <FastForward size={14} />
+              <span>
+                已完成<strong>「{pullPrompt.completedTitle}」</strong> · 当前时间{" "}
+                <strong>{pullPrompt.nowLabel}</strong>，是否将「
+                {pullPrompt.nextTaskTitle}」（原定 {pullPrompt.nextTaskOriginalStart}
+                ）等后续任务直接提前到现在开始？
+              </span>
+            </div>
+            <div className="planner-pull-actions">
               <button
                 type="button"
-                className="table-bar-btn"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => editor.chain().focus().addRowBefore().run()}
-                title="在当前行上方插入一行"
+                className="planner-btn primary sm"
+                onClick={handleConfirmPullForward}
               >
-                <ArrowUpToLine size={13} />
-                <span>上方加行</span>
+                提前到现在开始
               </button>
               <button
                 type="button"
-                className="table-bar-btn"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => editor.chain().focus().addRowAfter().run()}
-                title="在当前行下方插入一行"
+                className="planner-btn ghost sm"
+                onClick={() => setPullPrompt(null)}
               >
-                <ArrowDownToLine size={13} />
-                <span>下方加行</span>
+                保持原时间
               </button>
               <button
                 type="button"
-                className="table-bar-btn"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => editor.chain().focus().addColumnBefore().run()}
-                title="在当前列左侧插入一列"
+                className="planner-icon-btn"
+                title="关闭提示"
+                onClick={() => setPullPrompt(null)}
               >
-                <ArrowLeftToLine size={13} />
-                <span>左侧加列</span>
-              </button>
-              <button
-                type="button"
-                className="table-bar-btn"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => editor.chain().focus().addColumnAfter().run()}
-                title="在当前列右侧插入一列"
-              >
-                <ArrowRightToLine size={13} />
-                <span>右侧加列</span>
+                <X size={13} />
               </button>
             </div>
-
-            <div className="table-bar-divider" />
-
-            <div className="table-bar-group">
-              <button
-                type="button"
-                className="table-bar-btn icon-only"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() =>
-                  editor.chain().focus().setColumnTextAlign("left").run()
-                }
-                title="当前列左对齐"
-              >
-                <AlignLeft size={13} />
-              </button>
-              <button
-                type="button"
-                className="table-bar-btn icon-only"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() =>
-                  editor.chain().focus().setColumnTextAlign("center").run()
-                }
-                title="当前列居中对齐"
-              >
-                <AlignCenter size={13} />
-              </button>
-              <button
-                type="button"
-                className="table-bar-btn icon-only"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() =>
-                  editor.chain().focus().setColumnTextAlign("right").run()
-                }
-                title="当前列右对齐"
-              >
-                <AlignRight size={13} />
-              </button>
-            </div>
-
-            <div className="table-bar-divider" />
-
-            <div className="table-bar-group">
-              <button
-                type="button"
-                className="table-bar-btn danger"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => editor.chain().focus().deleteRow().run()}
-                title="删除当前行"
-              >
-                <Rows3 size={13} />
-                <span>删行</span>
-              </button>
-              <button
-                type="button"
-                className="table-bar-btn danger"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => editor.chain().focus().deleteColumn().run()}
-                title="删除当前列"
-              >
-                <Columns3 size={13} />
-                <span>删列</span>
-              </button>
-              <button
-                type="button"
-                className="table-bar-btn danger"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => editor.chain().focus().deleteTable().run()}
-                title="删除整个表格"
-              >
-                <Trash2 size={13} />
-                <span>删表</span>
-              </button>
-            </div>
-
-            <span className="table-bar-hint">
-              Enter 下一行 · Shift+Enter 换行 · Tab 右移 · 方向键可移出表格
-            </span>
           </div>
         )}
 
@@ -911,10 +1040,241 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
             typewriterMode ? "typewriter-mode-active" : ""
           }`}
         >
-          <div className="editor-page-canvas">
+          <div
+            ref={pageCanvasRef}
+            className="editor-page-canvas"
+            onContextMenu={handleCanvasContextMenu}
+          >
             <EditorContent editor={editor} />
+
+            {inTable && editor && tableBarPos && (
+              <div
+                className="table-context-bar"
+                role="toolbar"
+                aria-label="表格操作栏"
+                style={{
+                  top: `${tableBarPos.top}px`,
+                  left: `${tableBarPos.centerX}px`,
+                }}
+                onMouseDown={(e) => e.preventDefault()}
+              >
+                <div className="table-bar-group">
+                  <button
+                    type="button"
+                    className="table-bar-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => editor.chain().focus().addRowBefore().run()}
+                    title="在当前行上方插入一行"
+                  >
+                    <ArrowUpToLine size={13} />
+                    <span>上方加行</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="table-bar-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => editor.chain().focus().addRowAfter().run()}
+                    title="在当前行下方插入一行"
+                  >
+                    <ArrowDownToLine size={13} />
+                    <span>下方加行</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="table-bar-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => editor.chain().focus().addColumnBefore().run()}
+                    title="在当前列左侧插入一列"
+                  >
+                    <ArrowLeftToLine size={13} />
+                    <span>左侧加列</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="table-bar-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => editor.chain().focus().addColumnAfter().run()}
+                    title="在当前列右侧插入一列"
+                  >
+                    <ArrowRightToLine size={13} />
+                    <span>右侧加列</span>
+                  </button>
+                </div>
+
+                <div className="table-bar-divider" />
+
+                <div className="table-bar-group">
+                  <button
+                    type="button"
+                    className={`table-bar-btn icon-only ${activeTableAlign === "left" ? "active" : ""}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      editor.chain().focus().setTableAlign("left").run();
+                      setActiveTableAlign("left");
+                    }}
+                    title="整张表格左对齐"
+                  >
+                    <AlignLeft size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`table-bar-btn icon-only ${activeTableAlign === "center" ? "active" : ""}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      editor.chain().focus().setTableAlign("center").run();
+                      setActiveTableAlign("center");
+                    }}
+                    title="整张表格居中"
+                  >
+                    <AlignCenter size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`table-bar-btn icon-only ${activeTableAlign === "right" ? "active" : ""}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      editor.chain().focus().setTableAlign("right").run();
+                      setActiveTableAlign("right");
+                    }}
+                    title="整张表格右对齐"
+                  >
+                    <AlignRight size={13} />
+                  </button>
+                </div>
+
+                <div className="table-bar-divider" />
+
+                <div className="table-bar-group">
+                  <button
+                    type="button"
+                    className="table-bar-btn danger"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => editor.chain().focus().deleteRow().run()}
+                    title="删除当前行"
+                  >
+                    <Rows3 size={13} />
+                    <span>删行</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="table-bar-btn danger"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => editor.chain().focus().deleteColumn().run()}
+                    title="删除当前列"
+                  >
+                    <Columns3 size={13} />
+                    <span>删列</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="table-bar-btn danger"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => editor.chain().focus().deleteTable().run()}
+                    title="删除整个表格"
+                  >
+                    <Trash2 size={13} />
+                    <span>删表</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
+
+        {cellContextMenu &&
+          editor &&
+          createPortal(
+            <div
+              className="table-cell-context-menu"
+              style={{ left: cellContextMenu.x, top: cellContextMenu.y }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              <div className="table-cell-menu-section">单元格内容对齐</div>
+              <button
+                type="button"
+                className={`table-cell-menu-item ${cellContextMenu.cellAlign === "left" ? "active" : ""}`}
+                onClick={() => {
+                  editor.chain().focus().setCellTextAlign("left").run();
+                  setCellContextMenu(null);
+                }}
+              >
+                <AlignLeft size={13} />
+                <span>左对齐</span>
+                {cellContextMenu.cellAlign === "left" && (
+                  <Check size={12} className="table-cell-menu-check" />
+                )}
+              </button>
+              <button
+                type="button"
+                className={`table-cell-menu-item ${cellContextMenu.cellAlign === "center" ? "active" : ""}`}
+                onClick={() => {
+                  editor.chain().focus().setCellTextAlign("center").run();
+                  setCellContextMenu(null);
+                }}
+              >
+                <AlignCenter size={13} />
+                <span>居中对齐</span>
+                {cellContextMenu.cellAlign === "center" && (
+                  <Check size={12} className="table-cell-menu-check" />
+                )}
+              </button>
+              <button
+                type="button"
+                className={`table-cell-menu-item ${cellContextMenu.cellAlign === "right" ? "active" : ""}`}
+                onClick={() => {
+                  editor.chain().focus().setCellTextAlign("right").run();
+                  setCellContextMenu(null);
+                }}
+              >
+                <AlignRight size={13} />
+                <span>右对齐</span>
+                {cellContextMenu.cellAlign === "right" && (
+                  <Check size={12} className="table-cell-menu-check" />
+                )}
+              </button>
+
+              <div className="table-cell-menu-divider" />
+              <div className="table-cell-menu-section">整列内容对齐</div>
+              <button
+                type="button"
+                className="table-cell-menu-item"
+                onClick={() => {
+                  editor.chain().focus().setColumnTextAlign("left").run();
+                  setCellContextMenu(null);
+                }}
+              >
+                <AlignLeft size={13} />
+                <span>整列左对齐</span>
+              </button>
+              <button
+                type="button"
+                className="table-cell-menu-item"
+                onClick={() => {
+                  editor.chain().focus().setColumnTextAlign("center").run();
+                  setCellContextMenu(null);
+                }}
+              >
+                <AlignCenter size={13} />
+                <span>整列居中对齐</span>
+              </button>
+              <button
+                type="button"
+                className="table-cell-menu-item"
+                onClick={() => {
+                  editor.chain().focus().setColumnTextAlign("right").run();
+                  setCellContextMenu(null);
+                }}
+              >
+                <AlignRight size={13} />
+                <span>整列右对齐</span>
+              </button>
+            </div>,
+            document.body
+          )}
       </div>
     );
   }

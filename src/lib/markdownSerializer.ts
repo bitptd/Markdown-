@@ -326,11 +326,24 @@ function serializeTable(table: ProseMirrorNode, indent: string): string {
   const rows: string[][] = [];
   const alignments: (string | null)[] = [];
 
+  // Seed column alignments from O(1) table.attrs.colAligns
+  const colAligns = (table.attrs.colAligns || {}) as Record<string, string>;
+  for (const [k, v] of Object.entries(colAligns)) {
+    const idx = Number(k);
+    if (
+      Number.isInteger(idx) &&
+      idx >= 0 &&
+      (v === "left" || v === "center" || v === "right")
+    ) {
+      alignments[idx] = v;
+    }
+  }
+
   table.forEach((row, _rowOffset, rowIdx) => {
     if (row.type.name === "tableRow") {
       const cells: string[] = [];
       row.forEach((cell, _cellOffset, colIdx) => {
-        if (rowIdx === 0 || !alignments[colIdx]) {
+        if (!alignments[colIdx] && (rowIdx === 0 || !alignments[colIdx])) {
           const align = cell.attrs.textAlign
             ? String(cell.attrs.textAlign).toLowerCase()
             : null;
@@ -371,7 +384,19 @@ function serializeTable(table: ProseMirrorNode, indent: string): string {
   const headerLine = normalizeRow(rows[0]);
   const sepLine = `${indent}| ${sepCells.join(" | ")} |`;
   const bodyLines = rows.slice(1).map(normalizeRow);
-  return [headerLine, sepLine, ...bodyLines].join("\n");
+  const tableMd = [headerLine, sepLine, ...bodyLines].join("\n");
+
+  const tableAlign = table.attrs.tableAlign
+    ? String(table.attrs.tableAlign).toLowerCase()
+    : "";
+  if (
+    tableAlign === "left" ||
+    tableAlign === "center" ||
+    tableAlign === "right"
+  ) {
+    return `${indent}<div align="${tableAlign}">\n\n${tableMd}\n\n${indent}</div>`;
+  }
+  return tableMd;
 }
 
 function serializeImageNode(node: ProseMirrorNode): string {

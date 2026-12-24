@@ -325,6 +325,53 @@ function safeHtmlPlugin(md: MarkdownIt) {
     }
   );
 
+  // Block aligned table wrapper: <div align="left|center|right"> ...markdown or html table... </div>
+  md.block.ruler.before(
+    "html_block",
+    "safe_html_aligned_table_block",
+    (state, startLine, endLine, silent) => {
+      const startPos = state.bMarks[startLine] + state.tShift[startLine];
+      const maxPos = state.eMarks[startLine];
+      const first = state.src.slice(startPos, maxPos).trim();
+      const openMatch =
+        /^<div\b[^>]*\balign\s*=\s*["']?(left|center|right)["']?[^>]*>\s*$/i.exec(
+          first
+        );
+      if (!openMatch) return false;
+
+      let nextLine = startLine + 1;
+      const innerLines: string[] = [];
+      let foundClose = false;
+      while (nextLine < endLine) {
+        const raw = state.src.slice(state.bMarks[nextLine], state.eMarks[nextLine]);
+        if (/^\s*<\/div\s*>\s*$/i.test(raw)) {
+          foundClose = true;
+          nextLine++;
+          break;
+        }
+        innerLines.push(raw);
+        nextLine++;
+      }
+
+      if (!foundClose) return false;
+      const innerMd = innerLines.join("\n").trim();
+      // Only handle aligned <div> wrappers that actually contain a table
+      if (
+        !/^\|.+\|/m.test(innerMd) &&
+        !/^<table\b/i.test(innerMd)
+      ) {
+        return false;
+      }
+      if (silent) return true;
+
+      const token = state.push("safe_html_aligned_table", "div", 0);
+      token.content = innerMd;
+      token.meta = { align: openMatch[1].toLowerCase() };
+      state.line = nextLine;
+      return true;
+    }
+  );
+
   // Block <table>...</table>
   md.block.ruler.before(
     "html_block",
@@ -491,6 +538,15 @@ function safeHtmlPlugin(md: MarkdownIt) {
     };
     const bodyHtml = bodyMd ? md.render(bodyMd) : "<p></p>";
     return `<div data-type="details-block" data-summary="${escapeHtmlAttr(summary)}">${bodyHtml}</div>\n`;
+  };
+
+  md.renderer.rules.safe_html_aligned_table = (tokens, idx) => {
+    const align = tokens[idx].meta?.align || "center";
+    const rendered = md.render(tokens[idx].content);
+    return rendered.replace(
+      /<table\b/i,
+      `<table data-table-align="${escapeHtmlAttr(align)}"`
+    );
   };
 
   md.renderer.rules.safe_html_table = (tokens, idx) => {
@@ -1280,6 +1336,69 @@ function tiptapTaskListPlugin(md: MarkdownIt) {
   });
 }
 
+/**
+ * 11. O(1) Table Column Alignment Hoisting:
+ *     Moves GFM per-cell style="text-align:..." up to <table data-col-aligns="...">
+ *     so 2,000+ row tables have zero redundant cell style attributes and instant O(1) column alignment!
+ */
+function hoistTableColAlignsPlugin(md: MarkdownIt) {
+  md.core.ruler.after("tiptap_task_lists", "hoist_table_col_aligns", (state) => {
+    const tokens = state.tokens;
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].type !== "table_open") continue;
+
+      let closeIdx = -1;
+      let depth = 0;
+      for (let j = i; j < tokens.length; j++) {
+        if (tokens[j].type === "table_open") depth++;
+        else if (tokens[j].type === "table_close") {
+          depth--;
+          if (depth === 0) {
+            closeIdx = j;
+            break;
+          }
+        }
+      }
+      if (closeIdx === -1) continue;
+
+      const colAligns: string[] = [];
+      let inHeaderRow = false;
+      let colIdx = 0;
+
+      for (let j = i + 1; j < closeIdx; j++) {
+        const t = tokens[j];
+        if (t.type === "thead_open") {
+          inHeaderRow = true;
+          colIdx = 0;
+        } else if (t.type === "thead_close") {
+          inHeaderRow = false;
+        } else if (t.type === "th_open" || t.type === "td_open") {
+          const style = t.attrGet("style") || "";
+          const m = /text-align\s*:\s*(left|center|right)/i.exec(style);
+          if (inHeaderRow && t.type === "th_open") {
+            colAligns[colIdx] = m ? m[1].toLowerCase() : "";
+            colIdx++;
+          }
+          if (m) {
+            const remaining = style
+              .replace(/text-align\s*:\s*(left|center|right)\s*;?/gi, "")
+              .trim();
+            if (remaining) {
+              t.attrSet("style", remaining);
+            } else if (t.attrs) {
+              t.attrs = t.attrs.filter(([k]) => k !== "style");
+            }
+          }
+        }
+      }
+
+      if (colAligns.some(Boolean)) {
+        tokens[i].attrSet("data-col-aligns", colAligns.join(","));
+      }
+    }
+  });
+}
+
 function createMarkdownParser(): MarkdownIt {
   const md = new MarkdownIt({
     html: false,
@@ -1299,6 +1418,7 @@ function createMarkdownParser(): MarkdownIt {
   md.use(todoMetaPlugin);
   md.use(calloutPlugin);
   md.use(tiptapTaskListPlugin);
+  md.use(hoistTableColAlignsPlugin);
 
   // Custom fence renderer: route ```mermaid and ```math to dedicated TipTap blocks
   md.renderer.rules.fence = (tokens, idx) => {

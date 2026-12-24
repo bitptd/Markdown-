@@ -1,15 +1,177 @@
 import { Extension } from "@tiptap/core";
+import Table, { TableView } from "@tiptap/extension-table";
 import TableCell from "@tiptap/extension-table-cell";
 import TableHeader from "@tiptap/extension-table-header";
+import type { Node as PMNode } from "@tiptap/pm/model";
 import { TextSelection, type EditorState } from "@tiptap/pm/state";
 import {
+  CellSelection,
   TableMap,
   cellAround,
   isInTable,
   goToNextCell,
   selectedRect,
 } from "@tiptap/pm/tables";
-import type { EditorView } from "@tiptap/pm/view";
+import type { EditorView, ViewMutationRecord } from "@tiptap/pm/view";
+
+let tableUidCounter = 0;
+
+export type ColAlignValue = "left" | "center" | "right" | null;
+export type ColAlignMap = Record<string, "left" | "center" | "right">;
+
+function parseColAlignsAttr(raw: string | null): ColAlignMap {
+  if (!raw) return {};
+  const map: ColAlignMap = {};
+  const parts = raw.split(",");
+  for (let i = 0; i < parts.length; i++) {
+    const v = parts[i].trim().toLowerCase();
+    if (v === "left" || v === "center" || v === "right") {
+      map[String(i)] = v;
+    }
+  }
+  return map;
+}
+
+function serializeColAlignsAttr(map: ColAlignMap | null | undefined): string {
+  if (!map) return "";
+  const indices = Object.keys(map)
+    .map((k) => Number(k))
+    .filter((n) => Number.isInteger(n) && n >= 0);
+  if (indices.length === 0) return "";
+  const maxIdx = Math.max(...indices);
+  const arr: string[] = [];
+  for (let i = 0; i <= maxIdx; i++) {
+    arr.push(map[String(i)] || "");
+  }
+  return arr.join(",");
+}
+
+class AlignedTableView extends TableView {
+  private uid: string;
+  private styleEl: HTMLStyleElement | null = null;
+
+  constructor(node: PMNode, cellMinWidth: number) {
+    super(node, cellMinWidth);
+    this.uid = `tbl-${++tableUidCounter}`;
+    this.dom.setAttribute("data-tbl-uid", this.uid);
+    this.syncTableAlign(node);
+    this.syncColAligns(node);
+  }
+
+  update(node: PMNode): boolean {
+    const ok = super.update(node);
+    if (ok) {
+      this.syncTableAlign(node);
+      this.syncColAligns(node);
+    }
+    return ok;
+  }
+
+  ignoreMutation(mutation: ViewMutationRecord): boolean {
+    if (
+      mutation.type === "attributes" &&
+      "attributeName" in mutation &&
+      (mutation.attributeName === "data-table-align" ||
+        mutation.attributeName === "data-tbl-uid" ||
+        mutation.attributeName === "data-col-aligns")
+    ) {
+      return true;
+    }
+    if (
+      this.styleEl &&
+      (mutation.target === this.styleEl ||
+        this.styleEl.contains(mutation.target as Node))
+    ) {
+      return true;
+    }
+    return super.ignoreMutation(mutation);
+  }
+
+  private syncTableAlign(node: PMNode) {
+    const align = String(node.attrs.tableAlign || "").toLowerCase();
+    if (align === "left" || align === "center" || align === "right") {
+      this.dom.setAttribute("data-table-align", align);
+      this.table.setAttribute("data-table-align", align);
+    } else {
+      this.dom.removeAttribute("data-table-align");
+      this.table.removeAttribute("data-table-align");
+    }
+  }
+
+  /**
+   * O(1) column alignment rendering: updates a tiny scoped <style> rule per aligned column
+   * without touching a single <tr> or <td> DOM node (instant even on 2,000+ row tables!).
+   */
+  private syncColAligns(node: PMNode) {
+    const colAligns = (node.attrs.colAligns || {}) as ColAlignMap;
+    const entries = Object.entries(colAligns).filter(
+      ([, v]) => v === "left" || v === "center" || v === "right"
+    );
+
+    if (entries.length === 0) {
+      if (this.styleEl) {
+        this.styleEl.remove();
+        this.styleEl = null;
+      }
+      return;
+    }
+
+    const css = entries
+      .map(([colStr, align]) => {
+        const nth = Number(colStr) + 1;
+        return `.tiptap-editor-root .tableWrapper[data-tbl-uid="${this.uid}"] > table > tbody > tr > :nth-child(${nth}):not([data-align]) { text-align: ${align}; }`;
+      })
+      .join("\n");
+
+    if (!this.styleEl) {
+      this.styleEl = document.createElement("style");
+      this.dom.insertBefore(this.styleEl, this.table);
+    }
+    if (this.styleEl.textContent !== css) {
+      this.styleEl.textContent = css;
+    }
+  }
+}
+
+export const TableAligned = Table.extend({
+  addOptions() {
+    return {
+      ...this.parent?.(),
+      resizable: true,
+      View: AlignedTableView,
+    };
+  },
+
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      tableAlign: {
+        default: null,
+        parseHTML: (el) => {
+          const v = (
+            el.getAttribute("data-table-align") ||
+            el.getAttribute("align") ||
+            ""
+          ).toLowerCase();
+          return v === "left" || v === "center" || v === "right" ? v : null;
+        },
+        renderHTML: (attrs) =>
+          attrs.tableAlign ? { "data-table-align": attrs.tableAlign } : {},
+      },
+      colAligns: {
+        default: {},
+        parseHTML: (el) =>
+          parseColAlignsAttr(el.getAttribute("data-col-aligns")),
+        renderHTML: (attrs) => {
+          const serialized = serializeColAlignsAttr(
+            attrs.colAligns as ColAlignMap
+          );
+          return serialized ? { "data-col-aligns": serialized } : {};
+        },
+      },
+    };
+  },
+});
 
 export const TableCellAligned = TableCell.extend({
   addAttributes() {
@@ -18,9 +180,17 @@ export const TableCellAligned = TableCell.extend({
       textAlign: {
         default: null,
         parseHTML: (el) =>
-          el.style.textAlign || el.getAttribute("align") || null,
+          el.style.textAlign ||
+          el.getAttribute("data-align") ||
+          el.getAttribute("align") ||
+          null,
         renderHTML: (attrs) =>
-          attrs.textAlign ? { style: `text-align: ${attrs.textAlign}` } : {},
+          attrs.textAlign
+            ? {
+                style: `text-align: ${attrs.textAlign}`,
+                "data-align": attrs.textAlign,
+              }
+            : {},
       },
     };
   },
@@ -33,9 +203,17 @@ export const TableHeaderAligned = TableHeader.extend({
       textAlign: {
         default: null,
         parseHTML: (el) =>
-          el.style.textAlign || el.getAttribute("align") || null,
+          el.style.textAlign ||
+          el.getAttribute("data-align") ||
+          el.getAttribute("align") ||
+          null,
         renderHTML: (attrs) =>
-          attrs.textAlign ? { style: `text-align: ${attrs.textAlign}` } : {},
+          attrs.textAlign
+            ? {
+                style: `text-align: ${attrs.textAlign}`,
+                "data-align": attrs.textAlign,
+              }
+            : {},
       },
     };
   },
@@ -62,10 +240,17 @@ function getCellLocation(state: EditorState): CellLocation | null {
   const $cell = cellAround(state.selection.$from);
   if (!$cell || !$cell.nodeAfter) return null;
 
-  const tableDepth = $cell.depth - 2;
+  // cellAround($from) points inside tableRow right before tableCell,
+  // so walk upward from $cell.depth to locate the enclosing "table" node at any nesting depth.
+  let tableDepth = -1;
+  for (let d = $cell.depth; d >= 0; d--) {
+    if ($cell.node(d).type.name === "table") {
+      tableDepth = d;
+      break;
+    }
+  }
   if (tableDepth < 0) return null;
   const table = $cell.node(tableDepth);
-  if (table.type.name !== "table") return null;
 
   const tableStart = $cell.start(tableDepth);
   const tablePos = $cell.before(tableDepth);
@@ -175,13 +360,15 @@ function isAtCellEnd(state: EditorState, loc: CellLocation): boolean {
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
     tableExcelNavigation: {
+      setTableAlign: (align: "left" | "center" | "right" | null) => ReturnType;
+      setCellTextAlign: (align: "left" | "center" | "right" | null) => ReturnType;
       setColumnTextAlign: (align: "left" | "center" | "right" | null) => ReturnType;
     };
   }
 }
 
 /**
- * Excel-like keyboard navigation & column alignment inside TipTap tables:
+ * Excel-like keyboard navigation, whole-table alignment, & cell/column text alignment inside TipTap tables:
  * - Enter: move to cell directly below (adds a new row if on last row)
  * - Shift+Enter: insert line break (<br>) inside current cell
  * - Tab / Shift+Tab: move right / left across cells
@@ -193,26 +380,119 @@ export const TableExcelNavigation = Extension.create({
 
   addCommands() {
     return {
-      setColumnTextAlign:
+      setTableAlign:
         (align) =>
         ({ state, tr, dispatch }) => {
           const loc = getCellLocation(state);
           if (!loc) return false;
           if (dispatch) {
-            const seen = new Set<number>();
-            for (let r = 0; r < loc.map.height; r++) {
-              const offset = loc.map.map[r * loc.map.width + loc.col];
-              if (offset === undefined || seen.has(offset)) continue;
-              seen.add(offset);
-              const absPos = loc.tableStart + offset;
-              const node = state.doc.nodeAt(absPos);
-              if (node) {
-                tr.setNodeMarkup(absPos, undefined, {
+            tr.setNodeMarkup(loc.tablePos, undefined, {
+              ...loc.table.attrs,
+              tableAlign: align,
+            });
+            dispatch(tr);
+          }
+          return true;
+        },
+
+      setCellTextAlign:
+        (align) =>
+        ({ state, tr, dispatch }) => {
+          if (!isInTable(state)) return false;
+
+          if (state.selection instanceof CellSelection) {
+            if (dispatch) {
+              state.selection.forEachCell((node, pos) => {
+                tr.setNodeMarkup(pos, undefined, {
                   ...node.attrs,
                   textAlign: align,
                 });
+              });
+              dispatch(tr);
+            }
+            return true;
+          }
+
+          const loc = getCellLocation(state);
+          if (!loc) return false;
+          if (dispatch) {
+            tr.setNodeMarkup(loc.cellPos, undefined, {
+              ...loc.cellNode.attrs,
+              textAlign: align,
+            });
+            dispatch(tr);
+          }
+          return true;
+        },
+
+      setColumnTextAlign:
+        (align) =>
+        ({ state, tr, dispatch }) => {
+          if (!isInTable(state)) return false;
+
+          let tableNode: PMNode | null = null;
+          let tablePos = -1;
+          let tableStart = 0;
+          let map: TableMap | null = null;
+          let colStart = 0;
+          let colEnd = 0;
+
+          try {
+            const rect = selectedRect(state);
+            tableNode = rect.table;
+            tableStart = rect.tableStart;
+            tablePos = rect.tableStart - 1;
+            map = rect.map;
+            colStart = rect.left;
+            colEnd = rect.right;
+          } catch {
+            const loc = getCellLocation(state);
+            if (!loc) return false;
+            tableNode = loc.table;
+            tableStart = loc.tableStart;
+            tablePos = loc.tablePos;
+            map = loc.map;
+            colStart = loc.col;
+            colEnd = loc.col + 1;
+          }
+
+          if (!tableNode || tablePos < 0 || !map) return false;
+
+          if (dispatch) {
+            // O(1) column alignment: update table.attrs.colAligns once!
+            const nextColAligns: ColAlignMap = {
+              ...((tableNode.attrs.colAligns || {}) as ColAlignMap),
+            };
+            for (let c = colStart; c < colEnd; c++) {
+              if (align) {
+                nextColAligns[String(c)] = align;
+              } else {
+                delete nextColAligns[String(c)];
               }
             }
+            tr.setNodeMarkup(tablePos, undefined, {
+              ...tableNode.attrs,
+              colAligns: nextColAligns,
+            });
+
+            // Only clear explicit per-cell overrides if any exist (typically 0 cells, so zero extra node updates!)
+            const seen = new Set<number>();
+            for (let c = colStart; c < colEnd; c++) {
+              for (let r = 0; r < map.height; r++) {
+                const offset = map.map[r * map.width + c];
+                if (offset === undefined || seen.has(offset)) continue;
+                seen.add(offset);
+                const absPos = tableStart + offset;
+                const cellNode = state.doc.nodeAt(absPos);
+                if (cellNode && cellNode.attrs.textAlign) {
+                  tr.setNodeMarkup(absPos, undefined, {
+                    ...cellNode.attrs,
+                    textAlign: null,
+                  });
+                }
+              }
+            }
+
             dispatch(tr);
           }
           return true;

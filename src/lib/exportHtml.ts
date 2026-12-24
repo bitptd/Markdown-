@@ -164,17 +164,46 @@ export async function buildStandaloneHtml(params: {
   container.querySelectorAll('[data-type="todo-planner"]').forEach((el) => {
     const raw = el.getAttribute("data-config") || "{}";
     const cfg = parsePlannerConfig(raw);
-    const table = document.createElement("table");
-    const rows = cfg.tasks
+    const wrap = document.createElement("div");
+
+    const taskRows = cfg.tasks
       .map(
         (t) =>
-          `<tr><td>${t.inserted ? "⚡ " : ""}${t.title
+          `<tr><td>${t.completed ? "☑" : "☐"}</td><td>${t.inserted ? "⚡ " : ""}${t.title
             .replace(/&/g, "&amp;")
             .replace(/</g, "&lt;")}</td><td>${t.priority}</td><td>${t.ddl || "无 DDL（待定）"}</td><td>${formatHours(t.hours)}</td></tr>`
       )
       .join("");
-    table.innerHTML = `<thead><tr><th>任务内容</th><th>优先级</th><th>截止日期 (DDL)</th><th>预计工作量</th></tr></thead><tbody>${rows}</tbody>`;
-    el.replaceWith(table);
+    const taskTableHtml = `<table><thead><tr><th>完成</th><th>任务内容</th><th>优先级</th><th>截止日期 (DDL)</th><th>预计工作量</th></tr></thead><tbody>${taskRows}</tbody></table>`;
+
+    const scheduledRows = (cfg.scheduledTasks || [])
+      .filter((st) => st.title.trim())
+      .map(
+        (st) =>
+          `<tr><td>${st.completed ? "☑" : "☐"}</td><td>⏰ ${st.title
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")}</td><td>${st.date}</td><td>${st.startTime}–${st.endTime}</td></tr>`
+      )
+      .join("");
+    const scheduledHtml = scheduledRows
+      ? `<h3 style="margin-top:24px;">⏰ 定点任务</h3><table><thead><tr><th>完成</th><th>任务内容</th><th>指定日期</th><th>指定时段</th></tr></thead><tbody>${scheduledRows}</tbody></table>`
+      : "";
+
+    const fixedRows = (cfg.fixedTasks || [])
+      .filter((f) => f.enabled && f.title.trim())
+      .map(
+        (f) =>
+          `<tr><td>📌 ${f.title
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")}</td><td>${f.startTime}–${f.endTime}</td></tr>`
+      )
+      .join("");
+    const fixedHtml = fixedRows
+      ? `<h3 style="margin-top:24px;">📌 固定周期日程</h3><table><thead><tr><th>固定事项</th><th>固定时段</th></tr></thead><tbody>${fixedRows}</tbody></table>`
+      : "";
+
+    wrap.innerHTML = `${taskTableHtml}${scheduledHtml}${fixedHtml}`;
+    el.replaceWith(wrap);
   });
 
   // Render inline KaTeX
@@ -258,6 +287,24 @@ export async function buildStandaloneHtml(params: {
       img.replaceWith(wrap);
       wrap.append(img);
     }
+  });
+
+  // Apply O(1) table column alignments (data-col-aligns) to exported HTML tables
+  container.querySelectorAll("table[data-col-aligns]").forEach((tbl) => {
+    const raw = tbl.getAttribute("data-col-aligns") || "";
+    const aligns = raw.split(",").map((s) => s.trim().toLowerCase());
+    tbl.querySelectorAll("tr").forEach((tr) => {
+      Array.from(tr.children).forEach((cell, idx) => {
+        const a = aligns[idx];
+        if (
+          (a === "left" || a === "center" || a === "right") &&
+          !cell.getAttribute("data-align") &&
+          !(cell as HTMLElement).style.textAlign
+        ) {
+          (cell as HTMLElement).style.textAlign = a;
+        }
+      });
+    });
   });
 
   // Render task list checkboxes neatly
@@ -367,6 +414,10 @@ export async function buildStandaloneHtml(params: {
   .priority-p3 { background: rgba(100, 116, 139, 0.15); color: #64748b; }
   .ddl-export { display: inline-block; padding: 1px 7px; border-radius: 5px; font-size: 0.82em; background: rgba(9, 105, 218, 0.1); color: ${v.accent}; font-family: Consolas, monospace; }
   table { border-collapse: collapse; width: 100%; margin: 1.2em 0; }
+  table[data-table-align] { width: auto; }
+  table[data-table-align="left"] { margin-left: 0; margin-right: auto; }
+  table[data-table-align="center"] { margin-left: auto; margin-right: auto; }
+  table[data-table-align="right"] { margin-left: auto; margin-right: 0; }
   th, td { border: 1px solid ${v.border}; padding: 8px 12px; }
   th { background: ${v.codeBg}; font-weight: 600; }
   img { max-width: 100%; border-radius: 6px; }

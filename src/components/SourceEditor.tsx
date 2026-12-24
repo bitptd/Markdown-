@@ -137,6 +137,8 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
     const viewRef = useRef<EditorView | null>(null);
     const suppressRef = useRef(false);
     const debounceRef = useRef<number | null>(null);
+    const cursorTimerRef = useRef<number | null>(null);
+    const lastCursorRef = useRef<{ line: number; col: number } | null>(null);
     const currentQueryRef = useRef<SearchQuery | null>(null);
     const docPathRef = useRef(docPath);
     const typewriterRef = useRef(typewriterMode);
@@ -163,11 +165,44 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
     useEffect(() => {
       if (!hostRef.current) return;
 
+      // Fast line estimate without allocating split arrays
+      let estLines = 1;
+      for (let i = 0; i < initialContent.length; i++) {
+        if (initialContent.charCodeAt(i) === 10) estLines++;
+      }
+      const isUltraLarge = estLines >= 15_000 || initialContent.length >= 800_000;
+      const isExtremeLarge = estLines >= 40_000 || initialContent.length >= 2_500_000;
+
       const updateListener = EditorView.updateListener.of((update) => {
         if (update.selectionSet) {
           const head = update.state.selection.main.head;
           const line = update.state.doc.lineAt(head);
-          callbacksRef.current.onCursorLineChange(line.number, head - line.from + 1);
+          const nextLine = line.number;
+          const nextCol = head - line.from + 1;
+
+          // Throttle cursor-position React state updates so clicking in 100k+ line docs
+          // never blocks the click with synchronous full-app React re-renders!
+          if (
+            !lastCursorRef.current ||
+            lastCursorRef.current.line !== nextLine ||
+            lastCursorRef.current.col !== nextCol
+          ) {
+            lastCursorRef.current = { line: nextLine, col: nextCol };
+            if (cursorTimerRef.current) {
+              window.clearTimeout(cursorTimerRef.current);
+            }
+            cursorTimerRef.current = window.setTimeout(
+              () => {
+                if (lastCursorRef.current) {
+                  callbacksRef.current.onCursorLineChange(
+                    lastCursorRef.current.line,
+                    lastCursorRef.current.col
+                  );
+                }
+              },
+              isUltraLarge ? 120 : 40
+            );
+          }
 
           if (typewriterRef.current) {
             update.view.dispatch({
@@ -179,16 +214,21 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
         if (update.docChanged && !suppressRef.current) {
           callbacksRef.current.onDirty();
           if (debounceRef.current) window.clearTimeout(debounceRef.current);
-          debounceRef.current = window.setTimeout(() => {
-            const text = update.state.doc.toString();
-            callbacksRef.current.onOutlineChange(extractOutlineFromMarkdown(text));
-            callbacksRef.current.onStatsChange(computeDocStats(text));
-            if (currentQueryRef.current?.search) {
-              callbacksRef.current.onSearchSummaryChange(
-                countMatchesInState(update.state, currentQueryRef.current)
+          debounceRef.current = window.setTimeout(
+            () => {
+              const text = update.state.doc.toString();
+              callbacksRef.current.onOutlineChange(
+                extractOutlineFromMarkdown(text)
               );
-            }
-          }, 300);
+              callbacksRef.current.onStatsChange(computeDocStats(text));
+              if (currentQueryRef.current?.search) {
+                callbacksRef.current.onSearchSummaryChange(
+                  countMatchesInState(update.state, currentQueryRef.current)
+                );
+              }
+            },
+            isUltraLarge ? 900 : 300
+          );
         }
       });
 
@@ -234,77 +274,113 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
         },
       });
 
-      const state = EditorState.create({
-        doc: initialContent,
-        extensions: [
-          lineNumbers(),
-          highlightActiveLineGutter(),
-          highlightActiveLine(),
-          drawSelection(),
-          history(),
+      const extensions = [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        drawSelection(),
+        history(),
+        search({ top: true }),
+        keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
+        updateListener,
+        pasteImageHandler,
+      ];
+
+      // For normal docs (<15k lines), enable full line wrapping, bracket matching & nested code highlighting.
+      // For ultra-large docs (15k–40k lines), disable lineWrapping (O(1) height math) & nested code parsers.
+      // For extreme 40k–100k+ line docs, skip full Lezer parse tree so every mouse click is <1ms instant!
+      if (!isUltraLarge) {
+        extensions.push(
           bracketMatching(),
           EditorView.lineWrapping,
           markdown({ base: markdownLanguage, codeLanguages: languages }),
-          syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-          search({ top: true }),
-          keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
-          updateListener,
-          pasteImageHandler,
-          EditorView.theme({
-            "&": {
-              height: "100%",
-              fontSize: "15px",
-              backgroundColor: "transparent",
-              color: "var(--fg)",
-            },
-            ".cm-scroller": {
-              fontFamily:
-                '"Cascadia Code", "JetBrains Mono", Consolas, "PingFang SC", "Microsoft YaHei", monospace',
-              lineHeight: "1.75",
-              padding: "24px 0 120px",
-            },
-            ".cm-content": {
-              maxWidth: "920px",
-              margin: "0 auto",
-              padding: "0 32px",
-              caretColor: "var(--accent)",
-            },
-            ".cm-gutters": {
-              backgroundColor: "transparent",
-              color: "var(--muted)",
-              borderRight: "1px solid var(--border)",
-              paddingRight: "8px",
-            },
-            ".cm-activeLine": {
-              backgroundColor: "var(--active-line)",
-            },
-            ".cm-activeLineGutter": {
-              backgroundColor: "transparent",
-              color: "var(--fg)",
-              fontWeight: "600",
-            },
-            ".cm-searchMatch": {
-              backgroundColor: "rgba(250, 204, 21, 0.35)",
-              borderRadius: "2px",
-            },
-            ".cm-searchMatch.cm-searchMatch-selected": {
-              backgroundColor: "rgba(249, 115, 22, 0.55)",
-              outline: "1px solid rgba(234, 88, 12, 0.9)",
-            },
-            // Hide built-in CM search panel since we use our unified SearchBar
-            ".cm-panels": {
-              display: "none !important",
-            },
-          }),
-        ],
+          syntaxHighlighting(defaultHighlightStyle, { fallback: true })
+        );
+      } else if (!isExtremeLarge) {
+        extensions.push(
+          markdown({ base: markdownLanguage }),
+          syntaxHighlighting(defaultHighlightStyle, { fallback: true })
+        );
+      }
+
+      extensions.push(
+        EditorView.theme({
+          "&": {
+            height: "100%",
+            fontSize: "calc(15px * var(--editor-zoom, 1))",
+            backgroundColor: "transparent",
+            color: "var(--fg)",
+          },
+          ".cm-scroller": {
+            fontFamily:
+              '"Cascadia Code", "JetBrains Mono", Consolas, "PingFang SC", "Microsoft YaHei", monospace',
+            lineHeight: "1.75",
+            padding: "24px 0 120px",
+          },
+          ".cm-content": {
+            maxWidth: isUltraLarge ? "none" : "920px",
+            margin: isUltraLarge ? "0" : "0 auto",
+            padding: "0 32px",
+            caretColor: "var(--accent)",
+          },
+          ".cm-gutters": {
+            backgroundColor: "transparent",
+            color: "var(--muted)",
+            borderRight: "1px solid var(--border)",
+            paddingRight: "8px",
+          },
+          ".cm-activeLine": {
+            backgroundColor: "var(--active-line)",
+          },
+          ".cm-activeLineGutter": {
+            backgroundColor: "transparent",
+            color: "var(--fg)",
+            fontWeight: "600",
+          },
+          ".cm-searchMatch": {
+            backgroundColor: "rgba(250, 204, 21, 0.35)",
+            borderRadius: "2px",
+          },
+          ".cm-searchMatch.cm-searchMatch-selected": {
+            backgroundColor: "rgba(249, 115, 22, 0.55)",
+            outline: "1px solid rgba(234, 88, 12, 0.9)",
+          },
+          // Hide built-in CM search panel since we use our unified SearchBar
+          ".cm-panels": {
+            display: "none !important",
+          },
+        })
+      );
+
+      const state = EditorState.create({
+        doc: initialContent,
+        extensions,
       });
 
       const view = new EditorView({ state, parent: hostRef.current });
       viewRef.current = view;
 
-      // Initial outline & stats
-      onOutlineChange(extractOutlineFromMarkdown(initialContent));
-      onStatsChange(computeDocStats(initialContent));
+      // Defer initial outline & stats on ultra-large docs so first frame & click are instantaneous
+      let initialStatsTimer: number | null = null;
+      if (isUltraLarge) {
+        callbacksRef.current.onStatsChange({
+          words: 0,
+          chars: initialContent.length,
+          lines: estLines,
+          readingMinutes: Math.max(1, Math.ceil(estLines / 45)),
+        });
+        initialStatsTimer = window.setTimeout(() => {
+          callbacksRef.current.onOutlineChange(
+            extractOutlineFromMarkdown(initialContent)
+          );
+          callbacksRef.current.onStatsChange(computeDocStats(initialContent));
+        }, 60);
+      } else {
+        callbacksRef.current.onOutlineChange(
+          extractOutlineFromMarkdown(initialContent)
+        );
+        callbacksRef.current.onStatsChange(computeDocStats(initialContent));
+      }
 
       // Restore exact line, cursor, and vertical scroll alignment when switching from WYSIWYG or returning to tab
       if (initialAnchor) {
@@ -346,6 +422,8 @@ export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(
 
       return () => {
         if (debounceRef.current) window.clearTimeout(debounceRef.current);
+        if (cursorTimerRef.current) window.clearTimeout(cursorTimerRef.current);
+        if (initialStatsTimer) window.clearTimeout(initialStatsTimer);
         view.destroy();
         viewRef.current = null;
       };

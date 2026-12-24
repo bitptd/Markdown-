@@ -11,8 +11,10 @@ interface StatusBarProps {
   stats: DocStats;
   cursorPos: { line: number; col: number } | null;
   autoSave: boolean;
+  zoomPercent: number;
   onToggleMode: () => void;
   onToggleAutoSave: () => void;
+  onResetZoom: () => void;
 }
 
 export const StatusBar: React.FC<StatusBarProps> = ({
@@ -23,8 +25,10 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   stats,
   cursorPos,
   autoSave,
+  zoomPercent,
   onToggleMode,
   onToggleAutoSave,
+  onResetZoom,
 }) => {
   return (
     <footer className="status-bar">
@@ -58,6 +62,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             行 {cursorPos.line}, 列 {cursorPos.col}
           </span>
         )}
+        <button
+          type="button"
+          className={`status-pill ${zoomPercent !== 100 ? "active" : ""}`}
+          onClick={onResetZoom}
+          title="按住 Ctrl + 滚轮缩放（点击或按 Ctrl+0 重置为 100%）"
+        >
+          {zoomPercent}%
+        </button>
         <button
           type="button"
           className={`status-pill ${autoSave ? "active" : ""}`}

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Zap } from "lucide-react";
+import { ExternalLink, ImagePlus, X, Zap } from "lucide-react";
 
 import { Toolbar } from "./components/Toolbar";
 import { TabBar } from "./components/TabBar";
@@ -15,6 +15,10 @@ import {
   SourceEditor,
   type SourceEditorHandle,
 } from "./components/SourceEditor";
+import {
+  VirtualMarkdownViewer,
+  type VirtualMarkdownViewerHandle,
+} from "./components/VirtualMarkdownViewer";
 import { SearchBar } from "./components/SearchBar";
 import { StatusBar } from "./components/StatusBar";
 import { buildStandaloneHtml } from "./lib/exportHtml";
@@ -25,7 +29,11 @@ import {
 } from "./lib/templates";
 import { waitForAllMermaidRenders } from "./extensions/MermaidBlock";
 import { waitForAllLocalImages } from "./extensions/LocalImage";
-import { formatFileSize } from "./lib/outlineAndStats";
+import {
+  computeDocStats,
+  extractOutlineFromMarkdown,
+  formatFileSize,
+} from "./lib/outlineAndStats";
 import {
   copyEntryToDir,
   copyImageToAssets,
@@ -44,6 +52,7 @@ import {
   pickSaveMarkdownPath,
   pickWorkspaceFolder,
   readDirectoryTree,
+  readImageAsDataUrl,
   readMarkdownFile,
   renameFilePath,
   revealInExplorer,
@@ -177,6 +186,15 @@ export const App: React.FC = () => {
   const [externalDropTargetDir, setExternalDropTargetDir] = useState<
     string | null
   >(null);
+  const [zoomPercent, setZoomPercent] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("markdown-zoom"));
+    return Number.isFinite(saved) && saved >= 50 && saved <= 200 ? saved : 100;
+  });
+  const [previewImage, setPreviewImage] = useState<{
+    path: string;
+    name: string;
+    dataUrl: string;
+  } | null>(null);
 
   // In-document Search & Replace state
   const [searchOpen, setSearchOpen] = useState(false);
@@ -194,6 +212,7 @@ export const App: React.FC = () => {
   });
 
   const wysiwygRef = useRef<WysiwygEditorHandle>(null);
+  const virtualRef = useRef<VirtualMarkdownViewerHandle>(null);
   const sourceRef = useRef<SourceEditorHandle>(null);
   const toastTimerRef = useRef<number | null>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
@@ -201,6 +220,12 @@ export const App: React.FC = () => {
 
   // Ensure activeTabId always points to an existing tab
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  const isVirtualPreview = Boolean(
+    activeTab &&
+      activeTab.mode === "wysiwyg" &&
+      activeTab.isLargeFile &&
+      !activeTab.forceEditableWysiwyg
+  );
   const activeTabRef = useRef<DocumentTab | undefined>(activeTab);
   activeTabRef.current = activeTab;
   const workspacePathRef = useRef<string | null>(workspacePath);
@@ -229,6 +254,33 @@ export const App: React.FC = () => {
     localStorage.setItem("markdown-theme", theme);
   }, [theme]);
 
+  // Apply editor zoom CSS variable & persist
+  useEffect(() => {
+    document.documentElement.style.setProperty(
+      "--editor-zoom",
+      String(zoomPercent / 100)
+    );
+    localStorage.setItem("markdown-zoom", String(zoomPercent));
+  }, [zoomPercent]);
+
+  // Ctrl + Mouse Wheel Zoom (50% - 200%, step 10%)
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 10 : -10;
+      setZoomPercent((prev) => {
+        const next = Math.min(200, Math.max(50, prev + delta));
+        if (next !== prev) {
+          showToast(`缩放 ${next}%`);
+        }
+        return next;
+      });
+    };
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => window.removeEventListener("wheel", onWheel);
+  }, [showToast]);
+
   useEffect(() => {
     void preloadAllKatexFonts();
   }, []);
@@ -246,9 +298,24 @@ export const App: React.FC = () => {
     }
   }, [activeTab]);
 
+  // Compute outline & stats asynchronously when viewing a large file in Virtual Read-Only Preview
+  useEffect(() => {
+    if (!isVirtualPreview || !activeTab) return;
+    const text = activeTab.content;
+    const timer = window.setTimeout(() => {
+      setOutline(extractOutlineFromMarkdown(text));
+      setStats(computeDocStats(text));
+      setCursorPos(null);
+    }, 40);
+    return () => window.clearTimeout(timer);
+  }, [isVirtualPreview, activeTab?.id, activeTab?.revision, activeTab?.content]);
+
   /** Read latest markdown from the currently mounted editor without forcing constant re-renders */
   const readActiveEditorMarkdown = useCallback((): string => {
     if (!activeTab) return "";
+    if (isVirtualPreview) {
+      return activeTab.content;
+    }
     if (activeTab.mode === "wysiwyg" && wysiwygRef.current) {
       return wysiwygRef.current.getMarkdown();
     }
@@ -256,11 +323,14 @@ export const App: React.FC = () => {
       return sourceRef.current.getMarkdown();
     }
     return activeTab.content;
-  }, [activeTab]);
+  }, [activeTab, isVirtualPreview]);
 
   /** Read current scroll/cursor anchor from the mounted editor */
   const readActiveEditorAnchor = useCallback((): ViewAnchor | undefined => {
     if (!activeTab) return undefined;
+    if (isVirtualPreview && virtualRef.current) {
+      return virtualRef.current.getViewAnchor();
+    }
     if (activeTab.mode === "wysiwyg" && wysiwygRef.current) {
       return wysiwygRef.current.getViewAnchor();
     }
@@ -268,7 +338,7 @@ export const App: React.FC = () => {
       return sourceRef.current.getViewAnchor();
     }
     return activeTab.viewAnchor;
-  }, [activeTab]);
+  }, [activeTab, isVirtualPreview]);
 
   /** Snapshot current editor content & view position into activeTab before switching tabs */
   const flushActiveTabContent = useCallback((): string => {
@@ -346,8 +416,9 @@ export const App: React.FC = () => {
           filePath: res.path,
           content: res.content,
           isDirty: false,
-          mode: isLarge ? "source" : "wysiwyg",
+          mode: "wysiwyg",
           isLargeFile: isLarge,
+          forceEditableWysiwyg: false,
           sizeBytes: res.sizeBytes,
           lineCount: res.lineCount,
           revision: 1,
@@ -376,7 +447,7 @@ export const App: React.FC = () => {
 
         if (isLarge) {
           showToast(
-            `已为大型文件 (${formatFileSize(res.sizeBytes)}, ${res.lineCount.toLocaleString()} 行) 自动开启极速模式`
+            `已为大文档 (${formatFileSize(res.sizeBytes)}, ${res.lineCount.toLocaleString()} 行) 开启极速只读渲染模式`
           );
         }
 
@@ -406,7 +477,17 @@ export const App: React.FC = () => {
     if (!activeTab?.pendingJump) return;
     const { line, query } = activeTab.pendingJump;
     const timer = window.setTimeout(() => {
-      if (activeTab.mode === "source") {
+      if (isVirtualPreview) {
+        virtualRef.current?.scrollToLine(line);
+        if (query) {
+          virtualRef.current?.setSearch({
+            query,
+            caseSensitive: false,
+            useRegex: false,
+            wholeWord: false,
+          });
+        }
+      } else if (activeTab.mode === "source") {
         sourceRef.current?.scrollToLine(line);
         if (query) {
           sourceRef.current?.setSearch({
@@ -426,7 +507,7 @@ export const App: React.FC = () => {
       );
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [activeTab?.id, activeTab?.mode, activeTab?.pendingJump]);
+  }, [activeTab?.id, activeTab?.mode, activeTab?.pendingJump, isVirtualPreview]);
 
   // Open startup CLI files + subscribe to single-instance & native drag-drop events
   useEffect(() => {
@@ -705,6 +786,14 @@ export const App: React.FC = () => {
     const latest = readActiveEditorMarkdown();
     const anchor = readActiveEditorAnchor();
     const nextMode = activeTab.mode === "wysiwyg" ? "source" : "wysiwyg";
+    const nextBytes = new Blob([latest]).size;
+    let nextLines = 1;
+    for (let i = 0; i < latest.length; i++) {
+      if (latest.charCodeAt(i) === 10) nextLines++;
+    }
+    const nextIsLarge =
+      nextBytes >= LARGE_FILE_BYTES_THRESHOLD ||
+      nextLines >= LARGE_FILE_LINES_THRESHOLD;
     setTabs((prev) =>
       prev.map((t) =>
         t.id === activeTab.id
@@ -713,6 +802,9 @@ export const App: React.FC = () => {
               content: latest,
               viewAnchor: anchor,
               mode: nextMode,
+              isLargeFile: nextIsLarge,
+              sizeBytes: nextBytes,
+              lineCount: nextLines,
               revision: t.revision + 1,
             }
           : t
@@ -720,6 +812,66 @@ export const App: React.FC = () => {
     );
     setSearchSummary({ activeIndex: -1, total: 0 });
   }, [activeTab, readActiveEditorMarkdown, readActiveEditorAnchor]);
+
+  const handleSwitchToSourceAtLine = useCallback(
+    (line: number) => {
+      if (!activeTab) return;
+      const clampedLine = Math.max(1, line);
+      const ratio =
+        activeTab.lineCount > 1
+          ? Math.min(1, Math.max(0, (clampedLine - 1) / (activeTab.lineCount - 1)))
+          : 0;
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeTab.id
+            ? {
+                ...t,
+                mode: "source",
+                viewAnchor: {
+                  line: clampedLine,
+                  scrollRatio: ratio,
+                  viewportOffsetPx: 64,
+                  hasCursor: true,
+                },
+                revision: t.revision + 1,
+              }
+            : t
+        )
+      );
+      setSearchSummary({ activeIndex: -1, total: 0 });
+      showToast(`已定位至第 ${clampedLine.toLocaleString()} 行源码编辑`);
+    },
+    [activeTab, showToast]
+  );
+
+  const handleToggleForceEditableWysiwyg = useCallback(
+    (force: boolean) => {
+      if (!activeTab) return;
+      const latest = readActiveEditorMarkdown();
+      const anchor = readActiveEditorAnchor();
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeTab.id
+            ? {
+                ...t,
+                content: latest,
+                viewAnchor: anchor,
+                mode: "wysiwyg",
+                forceEditableWysiwyg: force,
+                revision: t.revision + 1,
+              }
+            : t
+        )
+      );
+      setSearchSummary({ activeIndex: -1, total: 0 });
+      showToast(
+        force
+          ? "已切换为可编辑实时排版模式（大文档可能略慢）"
+          : "已返回极速只读渲染模式"
+      );
+    },
+    [activeTab, readActiveEditorMarkdown, readActiveEditorAnchor, showToast]
+  );
 
   const handleOpenFileDialog = async () => {
     if (!isTauriEnv()) return;
@@ -873,6 +1025,48 @@ export const App: React.FC = () => {
       .catch(() => showToast(`复制${label}失败`));
   };
 
+  const handlePreviewImage = async (imagePath: string) => {
+    const name = imagePath.split(/[\\/]/).filter(Boolean).pop() || imagePath;
+    try {
+      const dataUrl = await readImageAsDataUrl(null, imagePath);
+      setPreviewImage({ path: imagePath, name, dataUrl });
+    } catch (err) {
+      showToast(`无法预览图片: ${String(err)}`);
+    }
+  };
+
+  const handleInsertImageFromTree = async (imagePath: string) => {
+    const docPath = activeTab?.filePath ?? null;
+    let mdSrc = imagePath.replace(/\\/g, "/");
+
+    if (docPath) {
+      const docDir = docPath
+        .slice(0, Math.max(docPath.lastIndexOf("\\"), docPath.lastIndexOf("/")))
+        .replace(/\\/g, "/");
+      const normImg = imagePath.replace(/\\/g, "/");
+      if (normImg.toLowerCase().startsWith(`${docDir.toLowerCase()}/`)) {
+        mdSrc = normImg.slice(docDir.length + 1);
+      } else if (isTauriEnv()) {
+        try {
+          const saved = await copyImageToAssets(docPath, imagePath);
+          mdSrc = saved.relativePath;
+        } catch {
+          // fallback to absolute path
+        }
+      }
+    }
+
+    const alt = (
+      imagePath.split(/[\\/]/).filter(Boolean).pop() || "image"
+    ).replace(/\.[^.]+$/, "");
+    if (activeTab?.mode === "wysiwyg") {
+      wysiwygRef.current?.insertImage(mdSrc, alt);
+    } else {
+      sourceRef.current?.insertImage(mdSrc, alt);
+    }
+    showToast(`已插入图片 ${mdSrc}`);
+  };
+
   const handleInsertImage = async () => {
     if (!isTauriEnv()) {
       const url = window.prompt("输入图片 URL 或路径：");
@@ -960,7 +1154,7 @@ export const App: React.FC = () => {
     window.setTimeout(cleanup, 3000);
   };
 
-  // Search bar handlers driving active editor (WYSIWYG or Source)
+  // Search bar handlers driving active editor (Virtual Preview, WYSIWYG, or Source)
   const applySearchToActiveEditor = useCallback(
     (opts: SearchOptions) => {
       const params = {
@@ -969,13 +1163,15 @@ export const App: React.FC = () => {
         useRegex: opts.useRegex,
         wholeWord: opts.wholeWord,
       };
-      if (activeTab?.mode === "wysiwyg") {
+      if (isVirtualPreview) {
+        virtualRef.current?.setSearch(params);
+      } else if (activeTab?.mode === "wysiwyg") {
         wysiwygRef.current?.setSearch(params);
       } else {
         sourceRef.current?.setSearch(params);
       }
     },
-    [activeTab?.mode]
+    [activeTab?.mode, isVirtualPreview]
   );
 
   const handleChangeSearchOptions = (patch: Partial<SearchOptions>) => {
@@ -994,7 +1190,9 @@ export const App: React.FC = () => {
   };
 
   const handleSearchNext = () => {
-    if (activeTab?.mode === "wysiwyg") {
+    if (isVirtualPreview) {
+      virtualRef.current?.nextMatch();
+    } else if (activeTab?.mode === "wysiwyg") {
       wysiwygRef.current?.nextMatch();
     } else {
       sourceRef.current?.nextMatch();
@@ -1002,7 +1200,9 @@ export const App: React.FC = () => {
   };
 
   const handleSearchPrev = () => {
-    if (activeTab?.mode === "wysiwyg") {
+    if (isVirtualPreview) {
+      virtualRef.current?.prevMatch();
+    } else if (activeTab?.mode === "wysiwyg") {
       wysiwygRef.current?.prevMatch();
     } else {
       sourceRef.current?.prevMatch();
@@ -1010,6 +1210,10 @@ export const App: React.FC = () => {
   };
 
   const handleReplaceCurrent = () => {
+    if (isVirtualPreview) {
+      showToast("只读预览模式不支持替换，请按 Ctrl+/ 切至源码模式极速替换");
+      return;
+    }
     if (activeTab?.mode === "wysiwyg") {
       wysiwygRef.current?.replaceCurrent(searchOptions.replaceText);
     } else {
@@ -1018,6 +1222,10 @@ export const App: React.FC = () => {
   };
 
   const handleReplaceAll = () => {
+    if (isVirtualPreview) {
+      showToast("只读预览模式不支持替换，请按 Ctrl+/ 切至源码模式极速替换");
+      return;
+    }
     if (activeTab?.mode === "wysiwyg") {
       wysiwygRef.current?.replaceAll(searchOptions.replaceText);
     } else {
@@ -1028,17 +1236,22 @@ export const App: React.FC = () => {
   const handleCloseSearch = useCallback(() => {
     setSearchOpen(false);
     setSearchSummary({ activeIndex: -1, total: 0 });
+    virtualRef.current?.clearSearch();
     wysiwygRef.current?.clearSearch();
     sourceRef.current?.clearSearch();
-    if (activeTab?.mode === "wysiwyg") {
-      wysiwygRef.current?.focus();
-    } else {
-      sourceRef.current?.focus();
+    if (!isVirtualPreview) {
+      if (activeTab?.mode === "wysiwyg") {
+        wysiwygRef.current?.focus();
+      } else {
+        sourceRef.current?.focus();
+      }
     }
-  }, [activeTab?.mode]);
+  }, [activeTab?.mode, isVirtualPreview]);
 
   const handleJumpToOutline = (item: OutlineItem) => {
-    if (activeTab?.mode === "wysiwyg") {
+    if (isVirtualPreview) {
+      virtualRef.current?.scrollToHeading(item.index, item);
+    } else if (activeTab?.mode === "wysiwyg") {
       wysiwygRef.current?.scrollToHeading(item.index);
     } else if (item.line) {
       sourceRef.current?.scrollToLine(item.line);
@@ -1046,6 +1259,10 @@ export const App: React.FC = () => {
   };
 
   const handleFormatAction = (action: string, payload?: unknown) => {
+    if (isVirtualPreview) {
+      showToast("当前为大文档只读渲染模式，双击段落或按 Ctrl+/ 切至源码模式编辑");
+      return;
+    }
     if (activeTab?.mode === "wysiwyg") {
       wysiwygRef.current?.runAction(action, payload);
     } else {
@@ -1101,8 +1318,13 @@ export const App: React.FC = () => {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Press Esc anywhere to clear active search highlights (from Ctrl+F or Workspace Search)
+      // Press Esc anywhere to close image preview or clear active search highlights
       if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (previewImage) {
+          e.preventDefault();
+          setPreviewImage(null);
+          return;
+        }
         if (searchOpen || searchSummary.total > 0) {
           e.preventDefault();
           handleCloseSearch();
@@ -1112,6 +1334,29 @@ export const App: React.FC = () => {
 
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
+
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        setZoomPercent((prev) => {
+          const next = Math.min(200, prev + 10);
+          showToast(`缩放 ${next}%`);
+          return next;
+        });
+        return;
+      } else if (e.key === "-") {
+        e.preventDefault();
+        setZoomPercent((prev) => {
+          const next = Math.max(50, prev - 10);
+          showToast(`缩放 ${next}%`);
+          return next;
+        });
+        return;
+      } else if (e.key === "0") {
+        e.preventDefault();
+        setZoomPercent(100);
+        showToast("缩放已重置为 100%");
+        return;
+      }
 
       if (e.key === "/") {
         e.preventDefault();
@@ -1148,7 +1393,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleToggleMode, handleSaveTab, handleCloseSearch, activeTab, searchOpen, searchSummary.total]);
+  }, [handleToggleMode, handleSaveTab, handleCloseSearch, activeTab, searchOpen, searchSummary.total, previewImage, showToast]);
 
   // Resizable sidebar drag handler
   const startSidebarResize = (e: React.MouseEvent) => {
@@ -1223,6 +1468,8 @@ export const App: React.FC = () => {
           onRevealInExplorer={handleRevealInExplorer}
           onCopyTextToClipboard={handleCopyTextToClipboard}
           onOpenFile={(path) => void openFileFromPath(path)}
+          onPreviewImage={(path) => void handlePreviewImage(path)}
+          onInsertImageFromTree={(path) => void handleInsertImageFromTree(path)}
           onJumpToOutline={handleJumpToOutline}
           onJumpToSearchMatch={(path, line, query) =>
             void openFileFromPath(path, { line, query })
@@ -1251,7 +1498,7 @@ export const App: React.FC = () => {
               <div className="large-file-banner-text">
                 <Zap size={14} />
                 <span>
-                  大型文档极速模式（{formatFileSize(activeTab.sizeBytes)} ·{" "}
+                  大文档极速源码模式（{formatFileSize(activeTab.sizeBytes)} ·{" "}
                   {activeTab.lineCount.toLocaleString()} 行）：已启用虚拟滚动以保证丝滑编辑与毫秒级搜索。
                 </span>
               </div>
@@ -1260,10 +1507,31 @@ export const App: React.FC = () => {
                 className="text-btn small"
                 onClick={handleToggleMode}
               >
-                切换实时排版
+                返回渲染预览 (Ctrl+/)
               </button>
             </div>
           )}
+
+          {activeTab?.isLargeFile &&
+            activeTab.mode === "wysiwyg" &&
+            activeTab.forceEditableWysiwyg && (
+              <div className="large-file-banner">
+                <div className="large-file-banner-text">
+                  <Zap size={14} />
+                  <span>
+                    当前处于大文档「可编辑实时排版」模式（
+                    {activeTab.lineCount.toLocaleString()} 行），若感觉卡顿可随时切回极速只读渲染。
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="text-btn small"
+                  onClick={() => handleToggleForceEditableWysiwyg(false)}
+                >
+                  切回极速只读渲染
+                </button>
+              </div>
+            )}
 
           <div className="editor-stage">
             <SearchBar
@@ -1280,7 +1548,22 @@ export const App: React.FC = () => {
               onClose={handleCloseSearch}
             />
 
-            {activeTab && activeTab.mode === "wysiwyg" ? (
+            {activeTab && isVirtualPreview ? (
+              <VirtualMarkdownViewer
+                ref={virtualRef}
+                tabId={activeTab.id}
+                content={activeTab.content}
+                lineCount={activeTab.lineCount}
+                docPath={activeTab.filePath}
+                theme={theme}
+                initialAnchor={activeTab.viewAnchor}
+                onSwitchToSourceAtLine={handleSwitchToSourceAtLine}
+                onForceEditableWysiwyg={() =>
+                  handleToggleForceEditableWysiwyg(true)
+                }
+                onSearchSummaryChange={setSearchSummary}
+              />
+            ) : activeTab && activeTab.mode === "wysiwyg" ? (
               <WysiwygEditor
                 ref={wysiwygRef}
                 tabId={activeTab.id}
@@ -1325,7 +1608,12 @@ export const App: React.FC = () => {
         stats={stats}
         cursorPos={cursorPos}
         autoSave={autoSave}
+        zoomPercent={zoomPercent}
         onToggleMode={handleToggleMode}
+        onResetZoom={() => {
+          setZoomPercent(100);
+          showToast("缩放已重置为 100%");
+        }}
         onToggleAutoSave={() => {
           setAutoSave((v) => {
             const next = !v;
@@ -1335,6 +1623,58 @@ export const App: React.FC = () => {
           });
         }}
       />
+
+      {previewImage && (
+        <div
+          className="image-lightbox-overlay"
+          onClick={() => setPreviewImage(null)}
+        >
+          <div
+            className="image-lightbox-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="image-lightbox-header">
+              <div className="image-lightbox-meta">
+                <strong>{previewImage.name}</strong>
+                <span title={previewImage.path}>{previewImage.path}</span>
+              </div>
+              <div className="image-lightbox-actions">
+                <button
+                  type="button"
+                  className="planner-btn primary sm"
+                  onClick={() => {
+                    const p = previewImage.path;
+                    setPreviewImage(null);
+                    void handleInsertImageFromTree(p);
+                  }}
+                >
+                  <ImagePlus size={13} />
+                  <span>插入到当前文档</span>
+                </button>
+                <button
+                  type="button"
+                  className="planner-btn secondary sm"
+                  onClick={() => void handleRevealInExplorer(previewImage.path)}
+                >
+                  <ExternalLink size={13} />
+                  <span>资源管理器</span>
+                </button>
+                <button
+                  type="button"
+                  className="planner-icon-btn"
+                  title="关闭 (Esc)"
+                  onClick={() => setPreviewImage(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+            <div className="image-lightbox-body">
+              <img src={previewImage.dataUrl} alt={previewImage.name} />
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && <div className="toast-pill">{toast}</div>}
     </div>

@@ -473,7 +473,7 @@ fn build_tree(dir: &Path, depth: usize, max_depth: usize) -> Vec<FileTreeNode> {
                 is_dir: true,
                 children: Some(children),
             });
-        } else if is_markdown_or_text_file(&path) {
+        } else if is_markdown_or_text_file(&path) || is_image_file(&path) {
             files.push(FileTreeNode {
                 name,
                 path: normalize_path_string(&path),
@@ -1055,6 +1055,18 @@ mod tests {
         let imported = import_external_entries(vec![c2.clone()], sub.clone()).unwrap();
         assert_eq!(imported.len(), 1);
         assert!(Path::new(&imported[0]).exists());
+
+        // Assets image files must appear in directory tree (Issue #6)
+        let assets = create_new_folder(root.to_string_lossy().to_string(), "assets".to_string()).unwrap();
+        let img_path = PathBuf::from(&assets).join("demo.png");
+        fs::write(&img_path, b"PNG").unwrap();
+        let tree = read_directory_tree(root.to_string_lossy().to_string(), Some(4)).unwrap();
+        let assets_node = tree.iter().find(|n| n.is_dir && n.name == "assets").unwrap();
+        let children = assets_node.children.as_ref().unwrap();
+        assert!(
+            children.iter().any(|c| !c.is_dir && c.name == "demo.png"),
+            "assets/demo.png must be visible in directory tree"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

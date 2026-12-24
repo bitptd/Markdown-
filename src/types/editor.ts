@@ -96,8 +96,10 @@ export interface DocumentTab {
   content: string;
   isDirty: boolean;
   mode: EditorMode;
-  /** True when file exceeds large-file threshold (auto-opens in ultra-fast CodeMirror mode) */
+  /** True when file exceeds large-file threshold (auto-opens in ultra-fast Virtual Preview mode) */
   isLargeFile: boolean;
+  /** User explicitly opted into editable TipTap WYSIWYG even on a large file */
+  forceEditableWysiwyg?: boolean;
   sizeBytes: number;
   lineCount: number;
   /** Monotonic counter bumped when external load/reload occurs */
@@ -112,6 +114,6 @@ export interface DocumentTab {
   };
 }
 
-/** Thresholds for automatic Large File High-Performance Mode */
-export const LARGE_FILE_BYTES_THRESHOLD = 300 * 1024; // 300 KB
-export const LARGE_FILE_LINES_THRESHOLD = 5000;
+/** Thresholds for automatic Large File Virtual Read-Only Preview Mode */
+export const LARGE_FILE_BYTES_THRESHOLD = 1024 * 1024; // 1 MB
+export const LARGE_FILE_LINES_THRESHOLD = 10000; // 10,000 lines

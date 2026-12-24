@@ -12,7 +12,11 @@ import {
   findPlannerNodeInDoc,
   syncPlannerTaskFieldByTitle,
 } from "../lib/plannerEditorSync";
-import { addDays, getTodayDateStr } from "../lib/workPlanner";
+import {
+  addDays,
+  getThisWeekDeadlineDate,
+  getTodayDateStr,
+} from "../lib/workPlanner";
 
 const PRIORITY_ORDER = ["P0", "P1", "P2", "P3"] as const;
 type PriorityLevel = (typeof PRIORITY_ORDER)[number];
@@ -167,7 +171,8 @@ const DdlBadgeView: React.FC<NodeViewProps> = ({
   const popRef = useRef<HTMLDivElement>(null);
   const status = computeDdlStatus(date);
 
-  const isPlannerDoc = Boolean(findPlannerNodeInDoc(editor.state.doc));
+  const foundPlanner = findPlannerNodeInDoc(editor.state.doc);
+  const isPlannerDoc = Boolean(foundPlanner);
 
   useEffect(() => {
     if (!open) return;
@@ -228,7 +233,7 @@ const DdlBadgeView: React.FC<NodeViewProps> = ({
     if (rect) {
       const left = Math.min(
         Math.max(12, rect.left),
-        Math.max(12, window.innerWidth - 252)
+        Math.max(12, window.innerWidth - 284)
       );
       const top =
         rect.bottom + 170 > window.innerHeight
@@ -240,6 +245,10 @@ const DdlBadgeView: React.FC<NodeViewProps> = ({
   };
 
   const today = getTodayDateStr();
+  const thisWeekEnd = getThisWeekDeadlineDate(
+    today,
+    foundPlanner?.config.satOverrides
+  );
 
   return (
     <NodeViewWrapper
@@ -287,6 +296,14 @@ const DdlBadgeView: React.FC<NodeViewProps> = ({
                 onClick={() => applyNewDdl(addDays(today, 3))}
               >
                 3天后
+              </button>
+              <button
+                type="button"
+                className="ddl-picker-chip"
+                title={`本周截止：${thisWeekEnd}`}
+                onClick={() => applyNewDdl(thisWeekEnd)}
+              >
+                本周
               </button>
               <button
                 type="button"

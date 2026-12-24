@@ -6,12 +6,15 @@ import {
   ClipboardPaste,
   Copy,
   Edit3,
+  Eye,
   ExternalLink,
   FilePlus,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
+  Image as ImageIcon,
+  ImagePlus,
   ListTree,
   RefreshCw,
   Scissors,
@@ -60,8 +63,16 @@ interface SidebarProps {
   onRevealInExplorer: (path: string) => Promise<void>;
   onCopyTextToClipboard: (text: string, label: string) => void;
   onOpenFile: (filePath: string) => void;
+  onPreviewImage: (imagePath: string) => void;
+  onInsertImageFromTree: (imagePath: string) => void;
   onJumpToOutline: (item: OutlineItem) => void;
   onJumpToSearchMatch: (filePath: string, line: number, query: string) => void;
+}
+
+const IMAGE_FILE_REGEX = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+
+function isImageFileName(nameOrPath: string): boolean {
+  return IMAGE_FILE_REGEX.test(nameOrPath);
 }
 
 function getParentDir(filePath: string): string {
@@ -107,6 +118,7 @@ interface TreeItemProps {
   onToggleExpand: (path: string) => void;
   onSelect: (node: FileTreeNode) => void;
   onOpenFile: (path: string) => void;
+  onPreviewImage: (path: string) => void;
   onContextMenu: (e: React.MouseEvent, node: FileTreeNode) => void;
   onStartInlineCreate: (dirPath: string, kind: "file" | "folder") => void;
   onCommitInlineCreate: (dirPath: string, kind: "file" | "folder", name: string) => void;
@@ -214,6 +226,7 @@ const TreeItem: React.FC<TreeItemProps> = ({
   onToggleExpand,
   onSelect,
   onOpenFile,
+  onPreviewImage,
   onContextMenu,
   onStartInlineCreate,
   onCommitInlineCreate,
@@ -340,6 +353,7 @@ const TreeItem: React.FC<TreeItemProps> = ({
                 onToggleExpand={onToggleExpand}
                 onSelect={onSelect}
                 onOpenFile={onOpenFile}
+                onPreviewImage={onPreviewImage}
                 onContextMenu={onContextMenu}
                 onStartInlineCreate={onStartInlineCreate}
                 onCommitInlineCreate={onCommitInlineCreate}
@@ -359,6 +373,7 @@ const TreeItem: React.FC<TreeItemProps> = ({
   }
 
   const parentDir = getParentDir(node.path);
+  const isImg = isImageFileName(node.name);
 
   return (
     <div
@@ -368,16 +383,24 @@ const TreeItem: React.FC<TreeItemProps> = ({
       draggable
       onClick={() => {
         onSelect(node);
-        onOpenFile(node.path);
+        if (isImg) {
+          onPreviewImage(node.path);
+        } else {
+          onOpenFile(node.path);
+        }
       }}
       onContextMenu={(e) => onContextMenu(e, node)}
       onDragStart={(e) => onInternalDragStart(e, node)}
       onDragOver={(e) => onInternalDragOverDir(e, parentDir)}
       onDrop={(e) => onInternalDropDir(e, parentDir)}
       onDragEnd={onInternalDragEnd}
-      title={node.path}
+      title={isImg ? `${node.path}（点击预览图片，右键可插入文档）` : node.path}
     >
-      <FileText size={14} className="tree-icon file" />
+      {isImg ? (
+        <ImageIcon size={14} className="tree-icon image" />
+      ) : (
+        <FileText size={14} className="tree-icon file" />
+      )}
       <span className="tree-label">{node.name}</span>
     </div>
   );
@@ -405,6 +428,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onRevealInExplorer,
   onCopyTextToClipboard,
   onOpenFile,
+  onPreviewImage,
+  onInsertImageFromTree,
   onJumpToOutline,
   onJumpToSearchMatch,
 }) => {
@@ -872,6 +897,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       onToggleExpand={handleToggleExpand}
                       onSelect={setSelectedNode}
                       onOpenFile={onOpenFile}
+                      onPreviewImage={onPreviewImage}
                       onContextMenu={openContextMenu}
                       onStartInlineCreate={handleStartInlineCreate}
                       onCommitInlineCreate={handleCommitInlineCreate}
@@ -1108,6 +1134,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </>
             )}
 
+            {ctxNode && !ctxNode.isDir && isImageFileName(ctxNode.name) && (
+              <>
+                <button
+                  type="button"
+                  className="tree-ctx-item"
+                  onClick={() => {
+                    const p = ctxNode.path;
+                    setContextMenu(null);
+                    onPreviewImage(p);
+                  }}
+                >
+                  <Eye size={14} />
+                  <span>预览图片</span>
+                </button>
+                <button
+                  type="button"
+                  className="tree-ctx-item"
+                  onClick={() => {
+                    const p = ctxNode.path;
+                    setContextMenu(null);
+                    onInsertImageFromTree(p);
+                  }}
+                >
+                  <ImagePlus size={14} />
+                  <span>插入到当前文档</span>
+                </button>
+                <div className="tree-ctx-sep" />
+              </>
+            )}
+
             {ctxNode && (
               <>
                 <button
@@ -1163,6 +1219,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <span className="tree-ctx-kbd">Ctrl+V</span>
             </button>
 
+            {ctxNode && !ctxNode.isDir && isImageFileName(ctxNode.name) && (
+              <>
+                <button
+                  type="button"
+                  className="tree-ctx-item"
+                  onClick={() => {
+                    const p = ctxNode.path;
+                    setContextMenu(null);
+                    onPreviewImage(p);
+                  }}
+                >
+                  <Eye size={14} />
+                  <span>预览图片</span>
+                </button>
+                <button
+                  type="button"
+                  className="tree-ctx-item"
+                  onClick={() => {
+                    const p = ctxNode.path;
+                    setContextMenu(null);
+                    onInsertImageFromTree(p);
+                  }}
+                >
+                  <ImagePlus size={14} />
+                  <span>插入到当前文档</span>
+                </button>
+                <div className="tree-ctx-sep" />
+              </>
+            )}
+
             {ctxNode && (
               <>
                 <div className="tree-ctx-sep" />
@@ -1206,6 +1292,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <Link2 size={14} />
               <span>复制路径</span>
             </button>
+            {ctxNode && !ctxNode.isDir && isImageFileName(ctxNode.name) && (
+              <>
+                <button
+                  type="button"
+                  className="tree-ctx-item"
+                  onClick={() => {
+                    const p = ctxNode.path;
+                    setContextMenu(null);
+                    onPreviewImage(p);
+                  }}
+                >
+                  <Eye size={14} />
+                  <span>预览图片</span>
+                </button>
+                <button
+                  type="button"
+                  className="tree-ctx-item"
+                  onClick={() => {
+                    const p = ctxNode.path;
+                    setContextMenu(null);
+                    onInsertImageFromTree(p);
+                  }}
+                >
+                  <ImagePlus size={14} />
+                  <span>插入到当前文档</span>
+                </button>
+                <div className="tree-ctx-sep" />
+              </>
+            )}
+
             {ctxNode && (
               <button
                 type="button"

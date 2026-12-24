@@ -2,121 +2,20 @@ import { Extension } from "@tiptap/core";
 import { Plugin, PluginKey, type EditorState } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Editor } from "@tiptap/core";
+import type { Node as PMNode } from "@tiptap/pm/model";
 import {
+  extractTaskItemTitle,
   findPlannerNodeInDoc,
-  findTaskByTitle,
-  syncPlannerTaskFieldByTitle,
+  normalizePlannerTitle,
+  regeneratePlannerInEditor,
+  syncTaskCompletionEverywhere,
+  type PullForwardPromptDetail,
 } from "../lib/plannerEditorSync";
-import { formatHours, getTodayDateStr } from "../lib/workPlanner";
+import { getTodayDateStr } from "../lib/workPlanner";
+
+export type { PullForwardPromptDetail };
 
 const todoExtendPluginKey = new PluginKey("todoExtend");
-
-const QUICK_EXTEND_HOURS = [0.5, 1, 1.5, 2, 3, 4, 6];
-
-let activePopoverEl: HTMLDivElement | null = null;
-let activeCleanup: (() => void) | null = null;
-
-function closeActiveExtendPopover() {
-  if (activeCleanup) {
-    activeCleanup();
-    activeCleanup = null;
-  }
-  if (activePopoverEl) {
-    activePopoverEl.remove();
-    activePopoverEl = null;
-  }
-}
-
-function openExtendPopover(
-  anchorBtn: HTMLElement,
-  editor: Editor,
-  taskTitle: string
-) {
-  closeActiveExtendPopover();
-
-  const found = findPlannerNodeInDoc(editor.state.doc);
-  if (!found) return;
-  const task = findTaskByTitle(found.config, taskTitle);
-  if (!task) return;
-
-  const pop = document.createElement("div");
-  pop.className = "todo-extend-popover";
-
-  const header = document.createElement("div");
-  header.className = "todo-extend-pop-header";
-  header.textContent = `「${task.title}」追加耗时（原估 ${formatHours(task.hours)}）`;
-  pop.appendChild(header);
-
-  const chipRow = document.createElement("div");
-  chipRow.className = "todo-extend-pop-chips";
-
-  for (const extra of QUICK_EXTEND_HOURS) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "todo-extend-pop-chip";
-    chip.textContent = `+${extra}h`;
-    chip.title = `追加 ${extra}h（总计 ${formatHours(task.hours + extra)}）并立即重排`;
-    chip.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-    });
-    chip.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      closeActiveExtendPopover();
-      syncPlannerTaskFieldByTitle(editor, task.title, (t) => ({
-        ...t,
-        hours: Math.round((t.hours + extra) * 4) / 4,
-      }));
-    });
-    chipRow.appendChild(chip);
-  }
-
-  pop.appendChild(chipRow);
-
-  const hint = document.createElement("div");
-  hint.className = "todo-extend-pop-hint";
-  hint.textContent = "点击即刻加时并自动重新排期后续任务";
-  pop.appendChild(hint);
-
-  document.body.appendChild(pop);
-  activePopoverEl = pop;
-
-  const rect = anchorBtn.getBoundingClientRect();
-  const popRect = pop.getBoundingClientRect();
-  let left = rect.left;
-  if (left + popRect.width > window.innerWidth - 12) {
-    left = Math.max(12, window.innerWidth - popRect.width - 12);
-  }
-  let top = rect.bottom + 6;
-  if (top + popRect.height > window.innerHeight - 12) {
-    top = Math.max(12, rect.top - popRect.height - 6);
-  }
-  pop.style.left = `${left}px`;
-  pop.style.top = `${top}px`;
-
-  const onOutsideDown = (ev: MouseEvent) => {
-    if (!pop.contains(ev.target as Node) && ev.target !== anchorBtn) {
-      closeActiveExtendPopover();
-    }
-  };
-  const onKeyDown = (ev: KeyboardEvent) => {
-    if (ev.key === "Escape") {
-      closeActiveExtendPopover();
-    }
-  };
-  const onScroll = () => closeActiveExtendPopover();
-
-  window.addEventListener("mousedown", onOutsideDown, true);
-  window.addEventListener("keydown", onKeyDown, true);
-  window.addEventListener("scroll", onScroll, true);
-
-  activeCleanup = () => {
-    window.removeEventListener("mousedown", onOutsideDown, true);
-    window.removeEventListener("keydown", onKeyDown, true);
-    window.removeEventListener("scroll", onScroll, true);
-  };
-}
 
 function parseTimeRangeMinutes(
   text: string
@@ -131,7 +30,75 @@ function parseTimeRangeMinutes(
   return { startMin, endMin };
 }
 
-function buildPlannerDecorations(
+interface TodayScheduleSnapshot {
+  checkedStateByTitle: Map<string, boolean>;
+  scheduleSlots: {
+    title: string;
+    startMin: number;
+    endMin: number;
+    isBreak: boolean;
+    isFixedOrScheduled: boolean;
+    isDone: boolean;
+  }[];
+}
+
+function inspectTodayPlannerState(doc: PMNode): TodayScheduleSnapshot {
+  const checkedStateByTitle = new Map<string, boolean>();
+  const scheduleSlots: TodayScheduleSnapshot["scheduleSlots"] = [];
+
+  let section: "none" | "todo" | "schedule" = "none";
+
+  doc.forEach((child) => {
+    if (child.type.name === "heading") {
+      const text = child.textContent.trim();
+      if (text.includes("每日待办事项")) {
+        section = "todo";
+      } else if (text.includes("每日日程时间表")) {
+        section = "schedule";
+      } else if (text.includes("任务总表")) {
+        section = "none";
+      }
+      return;
+    }
+
+    if (section === "todo" && child.type.name === "taskList") {
+      child.forEach((item) => {
+        if (item.type.name !== "taskItem") return;
+        const title = extractTaskItemTitle(item);
+        if (!title) return;
+        checkedStateByTitle.set(title, Boolean(item.attrs.checked));
+      });
+      return;
+    }
+
+    if (section === "schedule" && child.type.name === "table") {
+      child.forEach((row) => {
+        if (row.type.name !== "tableRow" || row.childCount < 5) return;
+        const c0 = row.child(0);
+        if (c0.type.name === "tableHeader") return;
+        const range = parseTimeRangeMinutes(c0.textContent);
+        if (!range) return;
+        const title = normalizePlannerTitle(row.child(2).textContent);
+        const note = row.child(4).textContent.trim();
+        const lastText =
+          row.childCount >= 6 ? row.child(row.childCount - 1).textContent.trim() : "";
+        scheduleSlots.push({
+          title,
+          startMin: range.startMin,
+          endMin: range.endMin,
+          isBreak: note.includes("休息") || title.includes("休息放松"),
+          isFixedOrScheduled:
+            note.includes("固定日程") || note.includes("定点任务"),
+          isDone: note.includes("已完成") || lastText === "☑",
+        });
+      });
+    }
+  });
+
+  return { checkedStateByTitle, scheduleSlots };
+}
+
+function buildScheduleDecorations(
   state: EditorState,
   editor: Editor
 ): DecorationSet {
@@ -140,7 +107,7 @@ function buildPlannerDecorations(
   if (!found) return DecorationSet.empty;
 
   const decorations: Decoration[] = [];
-  let section: "none" | "todo" | "schedule" = "none";
+  let section: "none" | "schedule" = "none";
   let currentScheduleDate: string | null = null;
 
   const today = getTodayDateStr();
@@ -150,13 +117,10 @@ function buildPlannerDecorations(
   doc.forEach((child, offset) => {
     if (child.type.name === "heading") {
       const text = child.textContent.trim();
-      if (text.includes("每日待办事项")) {
-        section = "todo";
-        currentScheduleDate = null;
-      } else if (text.includes("每日日程时间表")) {
+      if (text.includes("每日日程时间表")) {
         section = "schedule";
         currentScheduleDate = null;
-      } else if (text.includes("任务总表")) {
+      } else if (text.includes("任务总表") || text.includes("每日待办事项")) {
         section = "none";
         currentScheduleDate = null;
       } else if (section === "schedule") {
@@ -166,80 +130,9 @@ function buildPlannerDecorations(
       return;
     }
 
-    // 1. Inline "+ 加时" trigger on unfinished items inside 每日待办事项
-    if (section === "todo" && child.type.name === "taskList") {
-      child.forEach((item, itemOffset) => {
-        if (item.type.name !== "taskItem") return;
-        if (item.attrs.checked) return;
-
-        const firstPara = item.firstChild;
-        if (!firstPara || firstPara.type.name !== "paragraph") return;
-
-        let taskTitle = "";
-        firstPara.forEach((inline) => {
-          if (
-            !taskTitle &&
-            inline.isText &&
-            inline.marks.some((m) => m.type.name === "bold")
-          ) {
-            taskTitle = (inline.text || "").trim();
-          }
-        });
-        if (!taskTitle) {
-          taskTitle = firstPara.textContent
-            .replace(/[（(][^）)]*h[^）)]*[）)]/g, "")
-            .replace(/无DDL/g, "")
-            .replace(/🚨[^\s]*/g, "")
-            .replace(/🔥[^\s]*/g, "")
-            .trim();
-        }
-        if (!taskTitle) return;
-        if (!findTaskByTitle(found.config, taskTitle)) return;
-
-        const itemPos = offset + 1 + itemOffset;
-        const paraPos = itemPos + 1;
-        const widgetPos = paraPos + 1 + firstPara.content.size;
-        const capturedTitle = taskTitle;
-
-        decorations.push(
-          Decoration.widget(
-            widgetPos,
-            () => {
-              const host = document.createElement("span");
-              host.className = "todo-extend-host";
-              host.contentEditable = "false";
-
-              const btn = document.createElement("button");
-              btn.type = "button";
-              btn.className = "todo-extend-trigger";
-              btn.textContent = "+ 加时";
-              btn.title = "没做完？点击追加更多时间并重新排期";
-              btn.addEventListener("mousedown", (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-              });
-              btn.addEventListener("click", (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                openExtendPopover(btn, editor, capturedTitle);
-              });
-
-              host.appendChild(btn);
-              return host;
-            },
-            { side: 1, key: `extend-${widgetPos}-${capturedTitle}` }
-          )
-        );
-      });
-      return;
-    }
-
-    // 2. Live current-time focus highlight inside today's 每日日程时间表 table
-    if (
-      section === "schedule" &&
-      currentScheduleDate === today &&
-      child.type.name === "table"
-    ) {
+    if (section === "schedule" && child.type.name === "table") {
+      const isTodayTable =
+        currentScheduleDate === null || currentScheduleDate === today;
       let foundActiveNow = false;
       let nextUpcoming: {
         rowPos: number;
@@ -252,10 +145,88 @@ function buildPlannerDecorations(
         const firstCell = row.firstChild;
         if (!firstCell || firstCell.type.name === "tableHeader") return;
 
+        const rowPos = offset + 1 + rowOffset;
+        const rowTitle = normalizePlannerTitle(row.child(2).textContent);
+        const lastCellIdx = row.childCount - 1;
+        const lastCell = row.child(lastCellIdx);
+        const lastText = lastCell.textContent.trim();
+        const isDoneCell = lastText === "☑";
+
+        // 1. Render real interactive checkbox in the rightmost "完成" column (matching 每日待办事项!)
+        if (row.childCount >= 6 && (lastText === "☐" || lastText === "☑")) {
+          let cellPos = rowPos + 1;
+          for (let c = 0; c < lastCellIdx; c++) {
+            cellPos += row.child(c).nodeSize;
+          }
+          const para = lastCell.firstChild;
+          if (para && para.type.name === "paragraph" && para.content.size > 0) {
+            const textFrom = cellPos + 1 + 1;
+            const textTo = textFrom + para.content.size;
+
+            decorations.push(
+              Decoration.inline(textFrom, textTo, {
+                class: "schedule-check-raw-hidden",
+              })
+            );
+
+            const capturedTitle = rowTitle;
+            const capturedChecked = isDoneCell;
+            decorations.push(
+              Decoration.widget(
+                textTo,
+                () => {
+                  const wrap = document.createElement("span");
+                  wrap.className = "schedule-cell-check-wrap";
+                  wrap.contentEditable = "false";
+
+                  const cb = document.createElement("input");
+                  cb.type = "checkbox";
+                  cb.className = "schedule-cell-checkbox";
+                  cb.checked = capturedChecked;
+                  cb.title = capturedChecked
+                    ? "标记为未完成（同步更新待办与任务总表）"
+                    : "标记为已完成（同步更新待办与任务总表）";
+                  cb.addEventListener("mousedown", (e) => {
+                    e.stopPropagation();
+                  });
+                  cb.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                  });
+                  cb.addEventListener("change", (e) => {
+                    e.stopPropagation();
+                    syncTaskCompletionEverywhere(
+                      editor,
+                      capturedTitle,
+                      cb.checked
+                    );
+                  });
+
+                  wrap.appendChild(cb);
+                  return wrap;
+                },
+                {
+                  side: 1,
+                  key: `sched-cb-${rowPos}-${capturedChecked ? "1" : "0"}-${capturedTitle}`,
+                }
+              )
+            );
+          }
+
+          if (isDoneCell) {
+            decorations.push(
+              Decoration.node(rowPos, rowPos + row.nodeSize, {
+                class: "schedule-row-done",
+              })
+            );
+          }
+        }
+
+        // 2. Live current-time focus highlight on today's unfinished slots
+        if (!isTodayTable || isDoneCell) return;
+
         const range = parseTimeRangeMinutes(firstCell.textContent);
         if (!range) return;
 
-        const rowPos = offset + 1 + rowOffset;
         const cellPos = rowPos + 1;
         const cellFirstPara = firstCell.firstChild;
         const badgePos =
@@ -288,7 +259,6 @@ function buildPlannerDecorations(
         }
       });
 
-      // Between work blocks (e.g. lunch / dinner / before 09:00), gently highlight the next upcoming task
       if (!foundActiveNow && nextUpcoming) {
         const up = nextUpcoming as {
           rowPos: number;
@@ -320,23 +290,68 @@ function buildPlannerDecorations(
   return DecorationSet.create(doc, decorations);
 }
 
+/**
+ * Dynamic Schedule + 3-Way Checkbox Sync Extension:
+ * 1. Renders interactive checkboxes in 每日日程时间表's rightmost "完成" column.
+ * 2. Live highlights current focus slot (● 进行中 / 即将开始).
+ * 3. Watches checkbox toggles in 每日待办事项 and immediately syncs 每日日程时间表 & 任务总表.
+ * 4. Auto-Delay: reschedules unfinished tasks whose end time has passed.
+ */
 export const TodoExtend = Extension.create({
   name: "todoExtend",
 
   addProseMirrorPlugins() {
-    const editor = this.editor;
+    const editor: Editor = this.editor;
     return [
       new Plugin({
         key: todoExtendPluginKey,
         props: {
           decorations(state) {
-            return buildPlannerDecorations(state, editor);
+            return buildScheduleDecorations(state, editor);
           },
         },
         view(view) {
-          // Refresh live schedule highlight every 30s without marking doc dirty or polluting Undo
+          let prevCheckedMap = new Map<string, boolean>();
+          let lastAutoDelayKey = "";
+          let initialized = false;
+          let syncing = false;
+
+          const checkAutoDelay = () => {
+            const found = findPlannerNodeInDoc(view.state.doc);
+            if (!found) return;
+            const today = getTodayDateStr();
+            const now = new Date();
+            const nowMin = now.getHours() * 60 + now.getMinutes();
+            const snap = inspectTodayPlannerState(view.state.doc);
+
+            const expiredUnfinished = snap.scheduleSlots.find(
+              (slot) =>
+                !slot.isBreak &&
+                !slot.isFixedOrScheduled &&
+                !slot.isDone &&
+                slot.endMin <= nowMin &&
+                snap.checkedStateByTitle.get(slot.title) !== true
+            );
+
+            if (expiredUnfinished) {
+              const key = `${today}:${expiredUnfinished.title}:${expiredUnfinished.endMin}:${Math.floor(nowMin / 5)}`;
+              if (key !== lastAutoDelayKey) {
+                lastAutoDelayKey = key;
+                regeneratePlannerInEditor(editor, found.config);
+                window.dispatchEvent(
+                  new CustomEvent("markdown:planner-notice", {
+                    detail: {
+                      message: `⏱️「${expiredUnfinished.title}」已过原定结束时间且未完成，已自动动态延后排期`,
+                    },
+                  })
+                );
+              }
+            }
+          };
+
           const timer = window.setInterval(() => {
             if (!findPlannerNodeInDoc(view.state.doc)) return;
+            checkAutoDelay();
             const tr = view.state.tr
               .setMeta("liveSyntaxSync", true)
               .setMeta("addToHistory", false)
@@ -344,10 +359,65 @@ export const TodoExtend = Extension.create({
             view.dispatch(tr);
           }, 30_000);
 
+          const initTimer = window.setTimeout(() => {
+            if (findPlannerNodeInDoc(view.state.doc)) {
+              const snap = inspectTodayPlannerState(view.state.doc);
+              prevCheckedMap = snap.checkedStateByTitle;
+              initialized = true;
+              checkAutoDelay();
+            }
+          }, 600);
+
           return {
+            update(updatedView, prevState) {
+              if (updatedView.state.doc === prevState.doc) return;
+              const found = findPlannerNodeInDoc(updatedView.state.doc);
+              if (!found) {
+                prevCheckedMap = new Map();
+                initialized = false;
+                return;
+              }
+
+              const snap = inspectTodayPlannerState(updatedView.state.doc);
+              if (!initialized || syncing) {
+                prevCheckedMap = snap.checkedStateByTitle;
+                initialized = true;
+                return;
+              }
+
+              // Detect any taskItem checkbox toggle in 每日待办事项 -> sync to Schedule Table & Task Board!
+              const changedItems: { title: string; checked: boolean }[] = [];
+              for (const [title, checked] of snap.checkedStateByTitle.entries()) {
+                if (
+                  prevCheckedMap.has(title) &&
+                  prevCheckedMap.get(title) !== checked
+                ) {
+                  changedItems.push({ title, checked });
+                }
+              }
+              prevCheckedMap = snap.checkedStateByTitle;
+
+              if (changedItems.length > 0) {
+                syncing = true;
+                try {
+                  for (const item of changedItems) {
+                    syncTaskCompletionEverywhere(
+                      editor,
+                      item.title,
+                      item.checked
+                    );
+                  }
+                } finally {
+                  syncing = false;
+                  prevCheckedMap = inspectTodayPlannerState(
+                    editor.state.doc
+                  ).checkedStateByTitle;
+                }
+              }
+            },
             destroy() {
               window.clearInterval(timer);
-              closeActiveExtendPopover();
+              window.clearTimeout(initTimer);
             },
           };
         },

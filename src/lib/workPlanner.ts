@@ -1,12 +1,48 @@
 export type PriorityLevel = "P0" | "P1" | "P2" | "P3";
 
+export type FixedRecurrence =
+  | "weekly-end" // 每周五（若月末周六工作则为周六）
+  | "daily" // 每个工作日
+  | "weekly-mon"
+  | "weekly-tue"
+  | "weekly-wed"
+  | "weekly-thu"
+  | "weekly-fri"
+  | "biweekly-mon"
+  | "biweekly-tue"
+  | "biweekly-wed"
+  | "biweekly-thu"
+  | "biweekly-fri";
+
+export interface FixedRoutineTask {
+  id: string;
+  enabled: boolean;
+  title: string;
+  recurrence: FixedRecurrence;
+  startTime: string; // "HH:MM", e.g. "17:00"
+  endTime: string; // "HH:MM", e.g. "17:30"
+  /** Reference date for biweekly schedules (e.g. "2026-12-22" -> next is "2027-01-05") */
+  anchorDate?: string;
+}
+
+/** One-off task with an explicit, user-fixed date and time slot */
+export interface ScheduledTask {
+  id: string;
+  title: string;
+  date: string; // YYYY-MM-DD
+  startTime: string; // "HH:MM", e.g. "14:00"
+  endTime: string; // "HH:MM", e.g. "15:30"
+  completed?: boolean; // synced across 每日待办事项 / 每日日程时间表 / 定点任务表
+}
+
 export interface PlannerTask {
   id: string;
   title: string;
   priority: PriorityLevel;
-  ddl: string; // YYYY-MM-DD
+  ddl: string; // YYYY-MM-DD or "" (no deadline)
   hours: number; // total estimated hours (in 0.25h steps)
-  inserted?: boolean; // ad-hoc urgent insertion flag
+  inserted?: boolean; // ad-hoc urgent insertion flag (Tier -1 absolute priority)
+  completed?: boolean; // synced across 每日待办事项 / 每日日程时间表 / 任务总表
 }
 
 export interface PlannerConfig {
@@ -14,9 +50,47 @@ export interface PlannerConfig {
   warnHours: number; // default 8
   /** Explicit Saturday overrides: { "YYYY-MM-DD": true (work) | false (rest) } */
   satOverrides: Record<string, boolean>;
+  /** Standalone editable list of one-off fixed-time tasks */
+  scheduledTasks: ScheduledTask[];
+  /** Standalone editable list of fixed recurring tasks */
+  fixedTasks: FixedRoutineTask[];
+  /** Completion map for fixed tasks on specific dates: { "fx-id:YYYY-MM-DD": true } */
+  completedFixed: Record<string, boolean>;
   tasks: PlannerTask[];
   /** Signature stamped when the top checklist & schedule were last synced with this config */
   syncedSig?: string;
+}
+
+export const DEFAULT_FIXED_TASKS: FixedRoutineTask[] = [
+  {
+    id: "fx-weekly-report",
+    enabled: true,
+    title: "撰写周报",
+    recurrence: "weekly-end",
+    startTime: "17:00",
+    endTime: "17:30",
+  },
+  {
+    id: "fx-group-meeting",
+    enabled: true,
+    title: "组会",
+    recurrence: "biweekly-tue",
+    startTime: "19:00",
+    endTime: "20:30",
+    anchorDate: "2026-12-22", // This week's Tuesday -> next is 2027-01-05
+  },
+];
+
+export interface FixedOccurrence {
+  id: string; // routine id or scheduled task id
+  occurrenceKey: string; // `${id}:${date}`
+  kind: "fixed" | "scheduled";
+  title: string;
+  date: string;
+  startMin: number;
+  endMin: number;
+  hours: number;
+  completed: boolean;
 }
 
 export interface CheckedRecord {
@@ -36,6 +110,10 @@ export interface PlannedTodoItem {
   totalHours: number;
   cumulativeDoneAfter: number;
   inserted: boolean;
+  isFixed?: boolean;
+  isScheduled?: boolean;
+  fixedTimeRange?: string;
+  completed?: boolean;
   isOverdue: boolean;
   isDueToday: boolean;
 }
@@ -47,8 +125,21 @@ export interface ScheduleSlot {
   breakMinutes?: number;
   taskId: string;
   title: string;
-  priority: PriorityLevel;
-  slotLabel: "核心白班" | "核心晚班" | "加班" | "严重加班" | "已完成" | "休息";
+  cleanTitle: string; // title without 📌/⏰ prefix or progress tag for matching
+  priority?: PriorityLevel;
+  taskCumulativeHours?: number; // cumulative task hours completed by end of this slot
+  taskTotalHours?: number; // total estimated hours of the task
+  taskProgressPct?: number; // 0..100 rounded cumulative target percentage
+  slotLabel:
+    | "核心白班"
+    | "核心晚班"
+    | "加班"
+    | "严重加班"
+    | "已完成"
+    | "休息"
+    | "固定日程"
+    | "定点任务";
+  completed: boolean;
   isOvertime: boolean;
   isSevere: boolean;
 }
@@ -84,7 +175,9 @@ export interface PlannerAlert {
 
 export interface WorkPlanResult {
   today: string;
+  nowMinutes: number;
   days: PlannedDay[];
+  todayDay: PlannedDay;
   alerts: PlannerAlert[];
   pendingLastSaturdays: PendingLastSaturday[];
   upcomingSaturday: {
@@ -100,6 +193,7 @@ export interface WorkPlanResult {
       remainingHours: number;
       finishDate: string | null;
       willOverdue: boolean;
+      completed: boolean;
     }
   >;
 }
@@ -226,6 +320,13 @@ export function getTodayDateStr(): string {
   return formatLocalDate(new Date());
 }
 
+/** Current local time rounded up to nearest 5 minutes so tasks NEVER start in the past. */
+export function getCurrentStartMinutes(): number {
+  const now = new Date();
+  const raw = now.getHours() * 60 + now.getMinutes();
+  return Math.min(23 * 60 + 55, Math.ceil(raw / 5) * 5);
+}
+
 export function parseLocalDate(dateStr: string): Date {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
   if (!m) return new Date();
@@ -266,53 +367,241 @@ export function getUpcomingSaturday(fromDateStr: string): string {
   return addDays(fromDateStr, delta);
 }
 
+export function getThisWeekDeadlineDate(
+  fromDateStr?: string,
+  satOverrides?: Record<string, boolean>
+): string {
+  const today = fromDateStr || getTodayDateStr();
+  const wd = getWeekday(today);
+
+  let friDate: string;
+  let satDate: string;
+  if (wd === 0) {
+    friDate = addDays(today, 5);
+    satDate = addDays(today, 6);
+  } else if (wd === 6) {
+    const todayIsSatWork =
+      satOverrides?.[today] === true ||
+      (isLastSaturdayOfMonth(today) &&
+        !getChineseHoliday(today) &&
+        satOverrides?.[today] !== false);
+    if (todayIsSatWork) return today;
+    friDate = addDays(today, 6);
+    satDate = addDays(today, 7);
+  } else {
+    friDate = addDays(today, 5 - wd);
+    satDate = addDays(today, 6 - wd);
+  }
+
+  const satIsWorking =
+    satOverrides?.[satDate] === true ||
+    (isLastSaturdayOfMonth(satDate) &&
+      !getChineseHoliday(satDate) &&
+      satOverrides?.[satDate] !== false);
+
+  return satIsWorking ? satDate : friDate;
+}
+
 export function isWorkingDay(
   dateStr: string,
   satOverrides: Record<string, boolean>
 ): boolean {
   const wd = getWeekday(dateStr);
-  if (wd === 0) return false; // Sunday always off
+  if (wd === 0) return false;
   if (wd === 6) {
-    // Statutory holiday on month-end Saturday -> off unless user explicitly forces true
-    if (satOverrides[dateStr] === true) return true;
-    return false;
+    return satOverrides[dateStr] === true;
   }
   return true;
 }
 
-export function countWorkingDaysInclusive(
-  startDate: string,
-  endDate: string,
-  satOverrides: Record<string, boolean>
-): number {
-  if (endDate < startDate) return 0;
-  let count = 0;
-  let cur = startDate;
-  while (cur <= endDate) {
-    if (isWorkingDay(cur, satOverrides)) count++;
-    cur = addDays(cur, 1);
-  }
-  return count;
+function roundQuarter(hours: number): number {
+  return Math.round(hours * 12) / 12;
 }
 
-function roundQuarter(hours: number): number {
-  return Math.round(hours * 4) / 4;
+function floorQuarter(hours: number): number {
+  return Math.floor(hours * 12 + 1e-9) / 12;
 }
 
 function ceilQuarter(hours: number): number {
-  return Math.ceil(hours * 4 - 1e-9) / 4;
+  return Math.ceil(hours * 12 - 1e-9) / 12;
 }
 
 export function formatHours(h: number): string {
-  const rounded = roundQuarter(h);
-  if (Number.isInteger(rounded)) return `${rounded}h`;
-  return `${Number(rounded.toFixed(2))}h`;
+  const mins = Math.round(h * 60);
+  if (mins <= 0) return "0h";
+  if (mins < 30) return `${mins}分钟`;
+  if (mins % 60 === 0) return `${mins / 60}h`;
+  if (mins % 15 === 0) return `${Number((mins / 60).toFixed(2))}h`;
+  if (mins < 60) return `${mins}分钟`;
+  return `${Math.floor(mins / 60)}h${mins % 60}m`;
 }
 
-function minutesToHHMM(totalMin: number): string {
-  const h = Math.floor(totalMin / 60);
-  const m = totalMin % 60;
+export function parseHHMMToMinutes(hhmm: string, fallbackMin: number): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec((hhmm || "").trim());
+  if (!m) return fallbackMin;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 24 || min < 0 || min > 59) return fallbackMin;
+  return h * 60 + min;
+}
+
+export function minutesToHHMM(totalMin: number): string {
+  const clamped = Math.min(24 * 60, Math.max(0, totalMin));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+export function computeTimeRangeHours(
+  startTime: string,
+  endTime: string
+): number {
+  const start = parseHHMMToMinutes(startTime, 17 * 60);
+  const end = parseHHMMToMinutes(endTime, 17 * 60 + 30);
+  if (end <= start) return 0.5;
+  return Math.max(0.25, roundQuarter((end - start) / 60));
+}
+
+export function computeFixedTaskHours(task: {
+  startTime: string;
+  endTime: string;
+}): number {
+  return computeTimeRangeHours(task.startTime, task.endTime);
+}
+
+const RECURRENCE_WEEKDAY: Partial<Record<FixedRecurrence, number>> = {
+  "weekly-mon": 1,
+  "weekly-tue": 2,
+  "weekly-wed": 3,
+  "weekly-thu": 4,
+  "weekly-fri": 5,
+  "biweekly-mon": 1,
+  "biweekly-tue": 2,
+  "biweekly-wed": 3,
+  "biweekly-thu": 4,
+  "biweekly-fri": 5,
+};
+
+export function doesFixedTaskOccurOnDate(
+  task: FixedRoutineTask,
+  dateStr: string,
+  satOverrides: Record<string, boolean>
+): boolean {
+  if (!task.enabled || !task.title.trim()) return false;
+  const wd = getWeekday(dateStr);
+
+  if (task.recurrence === "daily") {
+    return isWorkingDay(dateStr, satOverrides);
+  }
+
+  if (task.recurrence === "weekly-end") {
+    if (wd === 6) {
+      return isLastSaturdayOfMonth(dateStr) && satOverrides[dateStr] === true;
+    }
+    if (wd === 5) {
+      const nextSat = addDays(dateStr, 1);
+      const satIsMonthEndWorking =
+        isLastSaturdayOfMonth(nextSat) && satOverrides[nextSat] === true;
+      return !satIsMonthEndWorking;
+    }
+    return false;
+  }
+
+  const targetWd = RECURRENCE_WEEKDAY[task.recurrence];
+  if (targetWd === undefined || wd !== targetWd) return false;
+
+  if (task.recurrence.startsWith("biweekly-")) {
+    const anchor = task.anchorDate || "2026-12-22";
+    const diff = diffCalendarDays(anchor, dateStr);
+    return diff >= 0 && diff % 14 === 0;
+  }
+
+  return true;
+}
+
+/**
+ * Get all reserved time-locked occurrences (both fixed recurring routines AND one-off scheduled tasks)
+ * for `dateStr`.
+ * By default (`onlyExactToday = true`), they ONLY appear on TODAY (`dateStr === today`)!
+ */
+export function getFixedOccurrencesForDay(
+  dateStr: string,
+  today: string,
+  nowMinutes: number,
+  satOverrides: Record<string, boolean>,
+  fixedTasks: FixedRoutineTask[],
+  completedFixed: Record<string, boolean> = {},
+  onlyExactToday = true,
+  scheduledTasks: ScheduledTask[] = []
+): FixedOccurrence[] {
+  if (onlyExactToday && dateStr !== today) {
+    return [];
+  }
+  const list: FixedOccurrence[] = [];
+  for (const task of fixedTasks) {
+    if (!doesFixedTaskOccurOnDate(task, dateStr, satOverrides)) continue;
+    const startMin = parseHHMMToMinutes(task.startTime, 17 * 60);
+    const endMin = Math.max(
+      startMin + 15,
+      parseHHMMToMinutes(task.endTime, startMin + 30)
+    );
+    const occKey = `${task.id}:${dateStr}`;
+    const completed = Boolean(completedFixed[occKey]);
+    // Show on today if not yet past endMin OR already completed today
+    if (dateStr > today || nowMinutes < endMin || completed) {
+      list.push({
+        id: task.id,
+        occurrenceKey: occKey,
+        kind: "fixed",
+        title: task.title.trim(),
+        date: dateStr,
+        startMin,
+        endMin,
+        hours: Math.max(0.25, roundQuarter((endMin - startMin) / 60)),
+        completed,
+      });
+    }
+  }
+
+  for (const st of scheduledTasks) {
+    if (!st.title.trim() || st.date !== dateStr) continue;
+    const startMin = parseHHMMToMinutes(st.startTime, 10 * 60);
+    const endMin = Math.max(
+      startMin + 15,
+      parseHHMMToMinutes(st.endTime, startMin + 60)
+    );
+    list.push({
+      id: st.id,
+      occurrenceKey: `${st.id}:${dateStr}`,
+      kind: "scheduled",
+      title: st.title.trim(),
+      date: dateStr,
+      startMin,
+      endMin,
+      hours: Math.max(0.25, roundQuarter((endMin - startMin) / 60)),
+      completed: Boolean(st.completed),
+    });
+  }
+
+  list.sort((a, b) => a.startMin - b.startMin);
+  return list;
+}
+
+export function getNextFixedOccurrenceDate(
+  task: FixedRoutineTask,
+  fromDate: string,
+  nowMinutes: number,
+  satOverrides: Record<string, boolean>
+): string | null {
+  if (!task.enabled || !task.title.trim()) return null;
+  const endMin = parseHHMMToMinutes(task.endTime, 17 * 60 + 30);
+  for (let i = 0; i <= 28; i++) {
+    const d = addDays(fromDate, i);
+    if (!doesFixedTaskOccurOnDate(task, d, satOverrides)) continue;
+    if (d === fromDate && nowMinutes >= endMin) continue;
+    return d;
+  }
+  return null;
 }
 
 interface TimeWindow {
@@ -321,32 +610,28 @@ interface TimeWindow {
   label: "核心白班" | "核心晚班" | "加班" | "严重加班";
   isOvertime: boolean;
   isSevere: boolean;
+  isSliverRest?: boolean; // <= 20 min core sliver left after clipping/fixed task -> rest only!
 }
 
-/**
- * Exact working time windows for a given day:
- * - Mon–Fri: 09:00–11:45 (2.75h) + 14:00–17:30 (3.5h) = 6.25h core daytime
- * - Mon, Tue, Thu ONLY: 19:00–20:30 (1.5h) core evening
- * - Saturday (confirmed): 09:00–11:45 + 14:00–17:30 (no evening core)
- * - Overtime extends evening windows and marks severe (>8h) clearly.
- */
-function buildDayTimeWindows(
+const CORE_WINDOW_TAIL_BUFFER_MIN = 20;
+
+function buildDayTimeWindowsRaw(
   weekday: number,
-  normalHours: number,
-  warnHours: number
+  startFromMin: number,
+  reservedFixed: FixedOccurrence[] = []
 ): TimeWindow[] {
   const hasCoreEvening = weekday === 1 || weekday === 2 || weekday === 4;
-  const windows: TimeWindow[] = [
+  const raw: TimeWindow[] = [
     {
-      startMin: 9 * 60, // 09:00
-      endMin: 11 * 60 + 45, // 11:45 (2.75h)
+      startMin: 9 * 60,
+      endMin: 11 * 60 + 45,
       label: "核心白班",
       isOvertime: false,
       isSevere: false,
     },
     {
-      startMin: 14 * 60, // 14:00
-      endMin: 17 * 60 + 30, // 17:30 (3.5h, cumulative 6.25h)
+      startMin: 14 * 60,
+      endMin: 17 * 60 + 30,
       label: "核心白班",
       isOvertime: false,
       isSevere: false,
@@ -354,24 +639,23 @@ function buildDayTimeWindows(
   ];
 
   if (hasCoreEvening) {
-    windows.push({
-      startMin: 19 * 60, // 19:00
-      endMin: 20 * 60 + 30, // 20:30 (1.5h, cumulative 7.75h)
+    raw.push({
+      startMin: 19 * 60,
+      endMin: 20 * 60 + 30,
       label: "核心晚班",
       isOvertime: false,
       isSevere: false,
     });
-    windows.push({
-      startMin: 20 * 60 + 30, // 20:30
-      endMin: 24 * 60, // late overtime if severe
+    raw.push({
+      startMin: 20 * 60 + 30,
+      endMin: 24 * 60,
       label: "加班",
       isOvertime: true,
       isSevere: false,
     });
   } else {
-    // Wed, Fri, or confirmed Saturday: evening is NOT core
-    windows.push({
-      startMin: 19 * 60, // 19:00
+    raw.push({
+      startMin: 19 * 60,
       endMin: 24 * 60,
       label: "加班",
       isOvertime: true,
@@ -379,66 +663,494 @@ function buildDayTimeWindows(
     });
   }
 
-  // Keep lint happy on parameters used by caller
-  void normalHours;
-  void warnHours;
-  return windows;
+  let windows: TimeWindow[] = [];
+  for (const w of raw) {
+    if (w.endMin <= startFromMin) continue;
+    windows.push({
+      ...w,
+      startMin: Math.max(w.startMin, startFromMin),
+    });
+  }
+
+  // Subtract ALL reserved fixed/scheduled intervals on this day so regular tasks NEVER overlap them
+  for (const fx of reservedFixed) {
+    const nextWindows: TimeWindow[] = [];
+    for (const w of windows) {
+      if (fx.endMin <= w.startMin || fx.startMin >= w.endMin) {
+        nextWindows.push(w);
+      } else {
+        if (fx.startMin > w.startMin) {
+          nextWindows.push({ ...w, endMin: fx.startMin });
+        }
+        if (fx.endMin < w.endMin) {
+          nextWindows.push({ ...w, startMin: fx.endMin });
+        }
+      }
+    }
+    windows = nextWindows;
+  }
+
+  // Mark any <= 20 min core sliver (e.g. 11:30-11:45 left after a 09:00-11:30 fixed/scheduled task)
+  // as rest-only so regular tasks are NEVER crammed into tiny fragments!
+  return windows.map((w) => {
+    if (
+      !w.isOvertime &&
+      w.endMin - w.startMin > 0 &&
+      w.endMin - w.startMin <= CORE_WINDOW_TAIL_BUFFER_MIN
+    ) {
+      return { ...w, isSliverRest: true };
+    }
+    return w;
+  });
 }
 
-/**
- * Map a day's completed + planned tasks onto exact clock time slots.
- */
+function buildDayTimeWindows(
+  weekday: number,
+  startFromMin: number,
+  reservedFixed: FixedOccurrence[] = []
+): TimeWindow[] {
+  return buildDayTimeWindowsRaw(weekday, startFromMin, reservedFixed).filter(
+    (w) => !w.isSliverRest
+  );
+}
+
+interface WindowCursor {
+  windows: TimeWindow[];
+  winIdx: number;
+  curMin: number;
+}
+
+function createWindowCursor(windows: TimeWindow[]): WindowCursor {
+  return {
+    windows,
+    winIdx: 0,
+    curMin: windows.length > 0 ? windows[0].startMin : 0,
+  };
+}
+
+function getRemainingCursorMinutes(cursor: WindowCursor): number {
+  let total = 0;
+  for (let i = cursor.winIdx; i < cursor.windows.length; i++) {
+    const w = cursor.windows[i];
+    const start = i === cursor.winIdx ? Math.max(w.startMin, cursor.curMin) : w.startMin;
+    if (w.endMin > start) {
+      total += w.endMin - start;
+    }
+  }
+  return total;
+}
+
+function advanceWindowCursor(cursor: WindowCursor, minutes: number): void {
+  let left = minutes;
+  while (left > 0 && cursor.winIdx < cursor.windows.length) {
+    const w = cursor.windows[cursor.winIdx];
+    if (cursor.curMin < w.startMin) cursor.curMin = w.startMin;
+    const avail = w.endMin - cursor.curMin;
+    if (avail <= 0) {
+      cursor.winIdx++;
+      if (cursor.winIdx < cursor.windows.length) {
+        cursor.curMin = cursor.windows[cursor.winIdx].startMin;
+      }
+      continue;
+    }
+    const take = Math.min(left, avail);
+    cursor.curMin += take;
+    left -= take;
+    if (cursor.curMin >= w.endMin) {
+      cursor.winIdx++;
+      if (cursor.winIdx < cursor.windows.length) {
+        cursor.curMin = cursor.windows[cursor.winIdx].startMin;
+      }
+    }
+  }
+}
+
+function advanceWindowCursorBreak(
+  cursor: WindowCursor,
+  includePostTaskBreak: boolean
+): void {
+  if (cursor.winIdx >= cursor.windows.length) return;
+  const w = cursor.windows[cursor.winIdx];
+  if (cursor.curMin <= w.startMin || cursor.curMin >= w.endMin) return;
+
+  if (includePostTaskBreak) {
+    const breakMin = Math.min(15, w.endMin - cursor.curMin);
+    if (breakMin > 0) {
+      cursor.curMin += breakMin;
+    }
+  }
+
+  // End-of-core-session 20-minute buffer rule:
+  // If a task just ended and <= 20 minutes remain before the end of a core session
+  // (morning 11:45, afternoon 17:30/fixed slot, evening 20:30), do NOT start a new task —
+  // leave the remaining <= 20 minutes for rest and advance to the next session!
+  if (!w.isOvertime && cursor.curMin < w.endMin) {
+    const rem = w.endMin - cursor.curMin;
+    if (rem <= CORE_WINDOW_TAIL_BUFFER_MIN) {
+      cursor.curMin = w.endMin;
+    }
+  }
+
+  if (cursor.curMin >= w.endMin) {
+    cursor.winIdx++;
+    if (cursor.winIdx < cursor.windows.length) {
+      cursor.curMin = cursor.windows[cursor.winIdx].startMin;
+    }
+  }
+}
+
+export function getAvailableCoreHours(
+  dateStr: string,
+  today: string,
+  nowMinutes: number,
+  satOverrides: Record<string, boolean>,
+  fixedTasks: FixedRoutineTask[] = DEFAULT_FIXED_TASKS,
+  completedFixed: Record<string, boolean> = {},
+  scheduledTasks: ScheduledTask[] = []
+): number {
+  if (!isWorkingDay(dateStr, satOverrides)) return 0;
+  const wd = getWeekday(dateStr);
+  const startFrom = dateStr === today ? nowMinutes : 0;
+  const fixed = getFixedOccurrencesForDay(
+    dateStr,
+    today,
+    nowMinutes,
+    satOverrides,
+    fixedTasks,
+    completedFixed,
+    false,
+    scheduledTasks
+  );
+  const windows = buildDayTimeWindows(wd, startFrom, fixed);
+  let totalMin = 0;
+  for (const w of windows) {
+    if (!w.isOvertime) {
+      totalMin += Math.max(0, w.endMin - w.startMin);
+    }
+  }
+  return floorQuarter(totalMin / 60);
+}
+
+function getAvailableMaxHours(
+  dateStr: string,
+  today: string,
+  nowMinutes: number,
+  satOverrides: Record<string, boolean>,
+  hardDailyCap: number,
+  fixedTasks: FixedRoutineTask[],
+  completedFixed: Record<string, boolean>,
+  scheduledTasks: ScheduledTask[] = []
+): number {
+  if (!isWorkingDay(dateStr, satOverrides)) return 0;
+  const wd = getWeekday(dateStr);
+  const startFrom = dateStr === today ? nowMinutes : 0;
+  const fixed = getFixedOccurrencesForDay(
+    dateStr,
+    today,
+    nowMinutes,
+    satOverrides,
+    fixedTasks,
+    completedFixed,
+    false,
+    scheduledTasks
+  );
+  const allFixedHours = roundQuarter(
+    fixed.reduce((s, f) => s + f.hours, 0)
+  );
+  const windows = buildDayTimeWindows(wd, startFrom, fixed);
+  let totalMin = 0;
+  for (const w of windows) {
+    totalMin += Math.max(0, w.endMin - w.startMin);
+  }
+  return Math.max(
+    0,
+    Math.min(
+      roundQuarter(hardDailyCap - allFixedHours),
+      floorQuarter(totalMin / 60)
+    )
+  );
+}
+
+function getNormalDayCapacity(
+  dateStr: string,
+  today: string,
+  nowMinutes: number,
+  normalHours: number,
+  doneHoursOnDay: number,
+  satOverrides: Record<string, boolean>,
+  fixedTasks: FixedRoutineTask[],
+  completedFixed: Record<string, boolean>,
+  scheduledTasks: ScheduledTask[] = []
+): number {
+  if (!isWorkingDay(dateStr, satOverrides)) return 0;
+  const fixed = getFixedOccurrencesForDay(
+    dateStr,
+    today,
+    nowMinutes,
+    satOverrides,
+    fixedTasks,
+    completedFixed,
+    false,
+    scheduledTasks
+  );
+  const allFixedHours = roundQuarter(
+    fixed.reduce((s, f) => s + f.hours, 0)
+  );
+  const coreAvail = getAvailableCoreHours(
+    dateStr,
+    today,
+    nowMinutes,
+    satOverrides,
+    fixedTasks,
+    completedFixed,
+    scheduledTasks
+  );
+  const quotaLeft = Math.max(
+    0,
+    roundQuarter(normalHours - doneHoursOnDay - allFixedHours)
+  );
+  return roundQuarter(Math.min(quotaLeft, coreAvail));
+}
+
+function sumNormalCapacityRange(
+  startDate: string,
+  endDate: string,
+  today: string,
+  nowMinutes: number,
+  normalHours: number,
+  doneToday: number,
+  satOverrides: Record<string, boolean>,
+  fixedTasks: FixedRoutineTask[],
+  completedFixed: Record<string, boolean>,
+  scheduledTasks: ScheduledTask[] = []
+): number {
+  if (endDate < startDate) return 0;
+  let sum = 0;
+  let cur = startDate;
+  while (cur <= endDate) {
+    sum += getNormalDayCapacity(
+      cur,
+      today,
+      nowMinutes,
+      normalHours,
+      cur === today ? doneToday : 0,
+      satOverrides,
+      fixedTasks,
+      completedFixed,
+      scheduledTasks
+    );
+    cur = addDays(cur, 1);
+  }
+  return roundQuarter(sum);
+}
+
+function sumCappedCapacityRange(
+  startDate: string,
+  endDate: string,
+  today: string,
+  nowMinutes: number,
+  dailyLimit: number,
+  doneToday: number,
+  satOverrides: Record<string, boolean>,
+  fixedTasks: FixedRoutineTask[],
+  completedFixed: Record<string, boolean>,
+  scheduledTasks: ScheduledTask[] = []
+): number {
+  if (endDate < startDate) return 0;
+  let sum = 0;
+  let cur = startDate;
+  while (cur <= endDate) {
+    if (isWorkingDay(cur, satOverrides)) {
+      const done = cur === today ? doneToday : 0;
+      const avail = getAvailableMaxHours(
+        cur,
+        today,
+        nowMinutes,
+        satOverrides,
+        dailyLimit,
+        fixedTasks,
+        completedFixed,
+        scheduledTasks
+      );
+      sum += Math.max(0, roundQuarter(Math.min(dailyLimit - done, avail)));
+    }
+    cur = addDays(cur, 1);
+  }
+  return roundQuarter(sum);
+}
+
+function countWorkingDaysWithCapacity(
+  startDate: string,
+  endDate: string,
+  today: string,
+  nowMinutes: number,
+  hardDailyCap: number,
+  satOverrides: Record<string, boolean>,
+  fixedTasks: FixedRoutineTask[],
+  completedFixed: Record<string, boolean>,
+  scheduledTasks: ScheduledTask[] = []
+): number {
+  if (endDate < startDate) return 0;
+  let count = 0;
+  let cur = startDate;
+  while (cur <= endDate) {
+    if (
+      getAvailableMaxHours(
+        cur,
+        today,
+        nowMinutes,
+        satOverrides,
+        hardDailyCap,
+        fixedTasks,
+        completedFixed,
+        scheduledTasks
+      ) > 0
+    ) {
+      count++;
+    }
+    cur = addDays(cur, 1);
+  }
+  return count;
+}
+
 function mapTasksToScheduleSlots(
   weekday: number,
+  startFromMin: number,
   completedItems: CheckedRecord[],
   todoItems: PlannedTodoItem[],
+  fixedOccurrences: FixedOccurrence[],
+  completedHoursToday: number,
   normalHours: number,
-  warnHours: number
+  warnHours: number,
+  allowOvertime = true
 ): ScheduleSlot[] {
-  const windows = buildDayTimeWindows(weekday, normalHours, warnHours);
-  const slots: ScheduleSlot[] = [];
+  const doneSlots: ScheduleSlot[] = [];
 
-  let winIdx = 0;
-  let curMin = windows[0].startMin;
-  let cumulativeMin = 0;
-  const normalMin = Math.round(normalHours * 60);
-  const warnMin = Math.round(warnHours * 60);
-
-  const allocate = (
-    item: {
-      taskId: string;
-      title: string;
-      priority: PriorityLevel;
-      hours: number;
-      completed?: boolean;
+  for (const c of completedItems) {
+    if (c.hours > 0) {
+      doneSlots.push({
+        start: "已完成",
+        end: "",
+        hours: c.hours,
+        taskId: c.taskId || "",
+        title: c.title,
+        cleanTitle: c.title,
+        priority: "P2",
+        slotLabel: "已完成",
+        completed: true,
+        isOvertime: false,
+        isSevere: false,
+      });
     }
-  ) => {
-    let leftMin = Math.round(item.hours * 60);
-    while (leftMin > 0 && winIdx < windows.length) {
-      const win = windows[winIdx];
-      if (curMin < win.startMin) curMin = win.startMin;
-      const avail = win.endMin - curMin;
-      if (avail <= 0) {
-        winIdx++;
-        if (winIdx < windows.length) curMin = windows[winIdx].startMin;
-        continue;
+  }
+
+  const timedEntries: { sortMin: number; slot: ScheduleSlot }[] = [];
+
+  for (const fx of fixedOccurrences) {
+    const isScheduled = fx.kind === "scheduled";
+    timedEntries.push({
+      sortMin: fx.startMin,
+      slot: {
+        start: minutesToHHMM(fx.startMin),
+        end: minutesToHHMM(fx.endMin),
+        hours: fx.hours,
+        taskId: fx.id,
+        title: isScheduled ? `⏰ ${fx.title}` : `📌 ${fx.title}`,
+        cleanTitle: fx.title,
+        slotLabel: isScheduled ? "定点任务" : "固定日程",
+        completed: fx.completed,
+        isOvertime: false,
+        isSevere: false,
+      },
+    });
+  }
+
+  const regularItems = todoItems.filter(
+    (t) => !t.isFixed && !t.isScheduled && t.hours > 0
+  );
+  const rawAllWindows = buildDayTimeWindowsRaw(
+    weekday,
+    startFromMin,
+    fixedOccurrences
+  );
+
+  // Emit rest slots for any <= 20 min core sliver left right after a fixed/scheduled task
+  // (e.g., 考试 09:00-11:30 leaves 11:30-11:45 = 15m -> ☕ 休息放松!)
+  for (const w of rawAllWindows) {
+    if (w.isSliverRest) {
+      const precededByFixed = fixedOccurrences.some(
+        (fx) => fx.endMin === w.startMin
+      );
+      if (precededByFixed || regularItems.length > 0) {
+        timedEntries.push({
+          sortMin: w.startMin,
+          slot: {
+            start: minutesToHHMM(w.startMin),
+            end: minutesToHHMM(w.endMin),
+            hours: 0,
+            breakMinutes: w.endMin - w.startMin,
+            taskId: "",
+            title: "☕ 休息放松",
+            cleanTitle: "",
+            priority: "P3",
+            slotLabel: "休息",
+            completed: false,
+            isOvertime: false,
+            isSevere: false,
+          },
+        });
       }
+    }
+  }
 
-      const take = Math.min(leftMin, avail);
-      const nextCum = cumulativeMin + take;
+  const allWindows = rawAllWindows.filter((w) => !w.isSliverRest);
+  const windows = allowOvertime
+    ? allWindows
+    : allWindows.filter((w) => !w.isOvertime);
 
-      let slotLabel: ScheduleSlot["slotLabel"] = item.completed
-        ? "已完成"
-        : win.label;
-      let isOvertime = win.isOvertime;
-      let isSevere = false;
+  if (regularItems.length > 0 && windows.length > 0) {
+    let winIdx = 0;
+    let curMin = windows[0].startMin;
+    const allFixedHours = fixedOccurrences.reduce((s, f) => s + f.hours, 0);
+    let cumulativeMin = Math.round((completedHoursToday + allFixedHours) * 60);
+    const normalMin = Math.round(normalHours * 60);
+    const warnMin = Math.round(warnHours * 60);
 
-      if (!item.completed) {
+    const allocate = (item: PlannedTodoItem) => {
+      let leftMin = Math.round(item.hours * 60);
+      let taskDoneSoFar = roundQuarter(
+        Math.max(0, item.cumulativeDoneAfter - item.hours)
+      );
+      while (leftMin > 0 && winIdx < windows.length) {
+        const win = windows[winIdx];
+        if (curMin < win.startMin) curMin = win.startMin;
+        const avail = win.endMin - curMin;
+        if (avail <= 0) {
+          winIdx++;
+          if (winIdx < windows.length) curMin = windows[winIdx].startMin;
+          continue;
+        }
+
+        const take = Math.min(leftMin, avail);
+        const takeHours = roundQuarter(take / 60);
+        taskDoneSoFar = roundQuarter(
+          Math.min(item.totalHours, taskDoneSoFar + takeHours)
+        );
+        const progressPct =
+          item.totalHours > 0
+            ? Math.min(100, Math.round((taskDoneSoFar / item.totalHours) * 100))
+            : 100;
+        const nextCum = cumulativeMin + take;
+
+        let slotLabel: ScheduleSlot["slotLabel"] = win.label;
+        let isOvertime = win.isOvertime;
+        let isSevere = false;
+
         if (nextCum > warnMin) {
           isOvertime = true;
           isSevere = true;
           slotLabel = "严重加班";
-        } else if (nextCum > normalMin) {
+        } else if (nextCum > normalMin || win.isOvertime) {
           isOvertime = true;
           if (win.label === "核心晚班") {
             slotLabel = "核心晚班";
@@ -448,136 +1160,182 @@ function mapTasksToScheduleSlots(
             slotLabel = "加班";
           }
         }
-      }
 
-      slots.push({
-        start: minutesToHHMM(curMin),
-        end: minutesToHHMM(curMin + take),
-        hours: roundQuarter(take / 60),
-        taskId: item.taskId,
-        title: item.title,
-        priority: item.priority,
-        slotLabel,
-        isOvertime,
-        isSevere,
-      });
-
-      curMin += take;
-      cumulativeMin = nextCum;
-      leftMin -= take;
-
-      if (curMin >= win.endMin) {
-        winIdx++;
-        if (winIdx < windows.length) curMin = windows[winIdx].startMin;
-      }
-    }
-  };
-
-  const allItems: {
-    taskId: string;
-    title: string;
-    priority: PriorityLevel;
-    hours: number;
-    completed?: boolean;
-  }[] = [
-    ...completedItems
-      .filter((c) => c.hours > 0)
-      .map((c) => ({
-        taskId: c.taskId || "",
-        title: c.title,
-        priority: "P2" as PriorityLevel,
-        hours: c.hours,
-        completed: true,
-      })),
-    ...todoItems
-      .filter((t) => t.hours > 0)
-      .map((t) => ({
-        taskId: t.taskId,
-        title: t.title,
-        priority: t.priority,
-        hours: t.hours,
-        completed: false,
-      })),
-  ];
-
-  for (let i = 0; i < allItems.length; i++) {
-    const item = allItems[i];
-    allocate(item);
-
-    // Insert a 15-minute break between tasks when this task >= 1.5h and another task follows
-    const hasNextTask = i < allItems.length - 1;
-    if (hasNextTask && item.hours >= 1.5 && winIdx < windows.length) {
-      const win = windows[winIdx];
-      // Only add break if we are mid-window (lunch/dinner gaps between windows already provide rest)
-      if (curMin > win.startMin && curMin < win.endMin) {
-        const breakMin = Math.min(15, win.endMin - curMin);
-        if (breakMin > 0) {
-          slots.push({
+        timedEntries.push({
+          sortMin: curMin,
+          slot: {
             start: minutesToHHMM(curMin),
-            end: minutesToHHMM(curMin + breakMin),
-            hours: 0,
-            breakMinutes: breakMin,
-            taskId: "",
-            title: "☕ 休息放松",
-            priority: "P3",
-            slotLabel: "休息",
-            isOvertime: false,
-            isSevere: false,
-          });
-          curMin += breakMin;
-          if (curMin >= win.endMin) {
-            winIdx++;
-            if (winIdx < windows.length) curMin = windows[winIdx].startMin;
+            end: minutesToHHMM(curMin + take),
+            hours: takeHours,
+            taskId: item.taskId,
+            title: item.title,
+            cleanTitle: item.title,
+            priority: item.priority,
+            taskCumulativeHours: taskDoneSoFar,
+            taskTotalHours: item.totalHours,
+            taskProgressPct: progressPct,
+            slotLabel,
+            completed: Boolean(item.completed),
+            isOvertime,
+            isSevere,
+          },
+        });
+
+        curMin += take;
+        cumulativeMin = nextCum;
+        leftMin -= take;
+
+        if (curMin >= win.endMin) {
+          winIdx++;
+          if (winIdx < windows.length) curMin = windows[winIdx].startMin;
+        }
+      }
+    };
+
+    for (let i = 0; i < regularItems.length; i++) {
+      const item = regularItems[i];
+      allocate(item);
+
+      const hasNextTask = i < regularItems.length - 1;
+      if (winIdx < windows.length) {
+        const win = windows[winIdx];
+        if (curMin > win.startMin && curMin < win.endMin) {
+          const restStart = curMin;
+          let restMin = 0;
+
+          if (hasNextTask && item.hours >= 1.5) {
+            const breakMin = Math.min(15, win.endMin - curMin);
+            if (breakMin > 0) {
+              restMin += breakMin;
+              curMin += breakMin;
+            }
+          }
+
+          // End-of-core-session <= 20 min tail buffer: leave for rest instead of starting a new task!
+          if (!win.isOvertime && curMin < win.endMin) {
+            const rem = win.endMin - curMin;
+            if (rem > 0 && rem <= CORE_WINDOW_TAIL_BUFFER_MIN) {
+              restMin += rem;
+              curMin = win.endMin;
+            }
+          }
+
+          if (restMin > 0) {
+            timedEntries.push({
+              sortMin: restStart,
+              slot: {
+                start: minutesToHHMM(restStart),
+                end: minutesToHHMM(restStart + restMin),
+                hours: 0,
+                breakMinutes: restMin,
+                taskId: "",
+                title: "☕ 休息放松",
+                cleanTitle: "",
+                priority: "P3",
+                slotLabel: "休息",
+                completed: false,
+                isOvertime: false,
+                isSevere: false,
+              },
+            });
+            if (curMin >= win.endMin) {
+              winIdx++;
+              if (winIdx < windows.length) curMin = windows[winIdx].startMin;
+            }
           }
         }
       }
     }
   }
 
-  return slots;
+  timedEntries.sort((a, b) => a.sortMin - b.sortMin);
+  return [...doneSlots, ...timedEntries.map((e) => e.slot)];
 }
 
-const MAX_PHYSICAL_HOURS_PER_DAY = 11; // hard ceiling per day; anything above spills to next day & flags overdue
+const MAX_PHYSICAL_HOURS_PER_DAY = 11;
 
 /**
- * Core Work Planning Engine:
- * 1. Overdue prevention STRICTLY outranks priority (even P3 about to miss DDL runs before safe P0).
- * 2. Upfront feasibility check warns immediately if any task is already overdue or doomed to miss DDL.
- * 3. Daily target = 6h normal -> dynamically scales up to 6–8h (overtime warning) -> >8h (severe warning) ONLY when needed to prevent overdue.
- * 4. Preserves all checked [x] items and subtracts their completed hours before planning remaining work.
- * 5. Handles ad-hoc urgent insertions (inserted=true) by prioritizing them into today while protecting overdue tasks.
- * 6. Weekends off by default, upcoming Saturday toggle, and automatic month-end Saturday detection skipping Chinese statutory holidays.
+ * Core Dynamic Work Planning Engine:
+ * - Simulates all future days internally for accurate DDL/overtime warnings & finish dates;
+ * - Top 每日待办事项 & 每日日程时间表 render ONLY TODAY (`todayDay`);
+ * - Fixed recurring tasks (撰写周报 / 组会 / user-added fixed tasks) ONLY appear in today's
+ *   Todo & Schedule on their EXACT occurrence day (`date === today`).
+ * - Completion state (`task.completed` / `completedFixed`) stays 3-way synced!
  */
 export function generateWorkPlan(
   config: PlannerConfig,
   checkedRecords: CheckedRecord[],
-  todayOverride?: string
+  todayOverride?: string,
+  nowMinutesOverride?: number
 ): WorkPlanResult {
   const today = todayOverride || getTodayDateStr();
+  const nowMinutes =
+    typeof nowMinutesOverride === "number"
+      ? nowMinutesOverride
+      : getCurrentStartMinutes();
   const normalHours = Math.max(1, Number(config.normalHours) || 6);
   const warnHours = Math.max(normalHours, Number(config.warnHours) || 8);
   const satOverrides = config.satOverrides || {};
+  const fixedTasks = Array.isArray(config.fixedTasks)
+    ? config.fixedTasks
+    : DEFAULT_FIXED_TASKS;
+  const scheduledTasks: ScheduledTask[] = Array.isArray(config.scheduledTasks)
+    ? config.scheduledTasks.map((st) => ({ ...st }))
+    : [];
+  const completedFixed: Record<string, boolean> = {
+    ...(config.completedFixed || {}),
+  };
 
-  // Aggregate already-checked hours per task & per date
-  const doneByTaskId = new Map<string, number>();
-  const doneByTitle = new Map<string, number>();
-  const checkedByDate = new Map<string, CheckedRecord[]>();
+  // Sync checkedRecords from today's markdown into done maps
+  const doneByTitleToday = new Map<string, number>();
+  const checkedTodayRecords: CheckedRecord[] = [];
+  const fixedTitleSet = new Set(fixedTasks.map((f) => f.title.trim()));
+  const scheduledTodayTitleSet = new Set(
+    scheduledTasks
+      .filter((st) => st.date === today && st.title.trim())
+      .map((st) => st.title.trim())
+  );
 
   for (const rec of checkedRecords) {
-    const list = checkedByDate.get(rec.date) || [];
-    list.push(rec);
-    checkedByDate.set(rec.date, list);
+    if (rec.date === today) {
+      const recTitle = rec.title.trim();
+      const matchingFixed = fixedTasks.find((f) => f.title.trim() === recTitle);
+      const matchingSched = scheduledTasks.find(
+        (st) => st.date === today && st.title.trim() === recTitle
+      );
+      if (matchingFixed) {
+        completedFixed[`${matchingFixed.id}:${today}`] = true;
+      } else if (matchingSched) {
+        matchingSched.completed = true;
+      } else {
+        checkedTodayRecords.push(rec);
+        doneByTitleToday.set(
+          recTitle,
+          roundQuarter((doneByTitleToday.get(recTitle) || 0) + rec.hours)
+        );
+      }
+    }
+  }
 
-    if (rec.taskId) {
-      doneByTaskId.set(
-        rec.taskId,
-        roundQuarter((doneByTaskId.get(rec.taskId) || 0) + rec.hours)
-      );
-    } else if (rec.title) {
-      doneByTitle.set(
-        rec.title.trim(),
-        roundQuarter((doneByTitle.get(rec.title.trim()) || 0) + rec.hours)
-      );
+  // Also include regular tasks marked `completed: true` in Task Table if not already in checkedTodayRecords
+  for (const t of config.tasks) {
+    if (t.completed && t.title.trim()) {
+      const title = t.title.trim();
+      if (
+        !doneByTitleToday.has(title) &&
+        !fixedTitleSet.has(title) &&
+        !scheduledTodayTitleSet.has(title)
+      ) {
+        const ddlTag = t.ddl ? ` @ddl(${t.ddl})` : " `无DDL`";
+        checkedTodayRecords.push({
+          date: today,
+          taskId: t.id,
+          title,
+          hours: roundQuarter(t.hours),
+          rawLine: `- [x] [${t.priority}] **${title}**（${formatHours(t.hours)}）${ddlTag}`,
+        });
+        doneByTitleToday.set(title, roundQuarter(t.hours));
+      }
     }
   }
 
@@ -590,11 +1348,13 @@ export function generateWorkPlan(
   const workingTasks: WorkingTask[] = config.tasks
     .filter((t) => t.title.trim().length > 0 && t.hours > 0)
     .map((t) => {
-      const done = roundQuarter(
-        (doneByTaskId.get(t.id) || 0) +
-          (doneByTaskId.has(t.id) ? 0 : doneByTitle.get(t.title.trim()) || 0)
-      );
-      const remaining = Math.max(0, roundQuarter(t.hours - done));
+      const title = t.title.trim();
+      const done = t.completed
+        ? roundQuarter(t.hours)
+        : roundQuarter(doneByTitleToday.get(title) || 0);
+      const remaining = t.completed
+        ? 0
+        : Math.max(0, roundQuarter(t.hours - done));
       return {
         ...t,
         hours: roundQuarter(t.hours),
@@ -623,7 +1383,7 @@ export function generateWorkPlan(
   ).sort();
 
   const alreadyDoneToday = roundQuarter(
-    (checkedByDate.get(today) || []).reduce((s, r) => s + r.hours, 0)
+    checkedTodayRecords.reduce((s, r) => s + r.hours, 0)
   );
 
   let worstFeasibilityLevel: "none" | "overtime" | "severe" | "doomed" = "none";
@@ -635,37 +1395,57 @@ export function generateWorkPlan(
         .filter((t) => t.ddl && t.ddl <= ddl)
         .reduce((s, t) => s + t.remaining, 0)
     );
-    const workDays = countWorkingDaysInclusive(today, ddl, satOverrides);
-    const todayIsWork = isWorkingDay(today, satOverrides);
+    const normalCap = sumNormalCapacityRange(
+      today,
+      ddl,
+      today,
+      nowMinutes,
+      normalHours,
+      alreadyDoneToday,
+      satOverrides,
+      fixedTasks,
+      completedFixed,
+      scheduledTasks
+    );
+    const warnCap = sumCappedCapacityRange(
+      today,
+      ddl,
+      today,
+      nowMinutes,
+      warnHours,
+      alreadyDoneToday,
+      satOverrides,
+      fixedTasks,
+      completedFixed,
+      scheduledTasks
+    );
+    const hardCap = sumCappedCapacityRange(
+      today,
+      ddl,
+      today,
+      nowMinutes,
+      MAX_PHYSICAL_HOURS_PER_DAY,
+      alreadyDoneToday,
+      satOverrides,
+      fixedTasks,
+      completedFixed,
+      scheduledTasks
+    );
 
-    const normalCap = Math.max(
-      0,
-      workDays * normalHours - (todayIsWork ? alreadyDoneToday : 0)
-    );
-    const warnCap = Math.max(
-      0,
-      workDays * warnHours - (todayIsWork ? alreadyDoneToday : 0)
-    );
-    const hardCap = Math.max(
-      0,
-      workDays * MAX_PHYSICAL_HOURS_PER_DAY -
-        (todayIsWork ? alreadyDoneToday : 0)
-    );
-
-    if (workDays === 0 || cumNeed > hardCap) {
+    if (cumNeed > hardCap) {
       const gap = roundQuarter(cumNeed - hardCap);
       worstFeasibilityLevel = "doomed";
       worstFeasibilityMsg =
-        workDays === 0
-          ? `**注定逾期预警**：截至 \`${ddl}\` 仍有 ${formatHours(cumNeed)} 任务待完成，但期间无可用工作日（可检查是否开启周六工作或调整 DDL）。`
-          : `**注定逾期预警**：截至 \`${ddl}\` 累计需 ${formatHours(cumNeed)}，即使按每天 ${MAX_PHYSICAL_HOURS_PER_DAY}h 极限加班也仅有 ${formatHours(hardCap)}（缺口 ${formatHours(gap)}），最开始即注定会有任务逾期，建议尽早沟通延期或削减工作量！`;
+        hardCap <= 0
+          ? `**注定逾期预警**：截至 \`${ddl}\` 仍有 ${formatHours(cumNeed)} 任务待完成，但当前时间之后已无可用工作时段（可检查是否开启周六工作或调整 DDL）。`
+          : `**注定逾期预警**：截至 \`${ddl}\` 累计需 ${formatHours(cumNeed)}，即使加班至极限也仅有 ${formatHours(hardCap)} 可用（缺口 ${formatHours(gap)}），最开始即注定会有任务逾期，建议尽早沟通延期或削减工作量！`;
       break;
     } else if (cumNeed > warnCap && worstFeasibilityLevel !== "severe") {
       worstFeasibilityLevel = "severe";
-      worstFeasibilityMsg = `**严重加班警告**：截至 \`${ddl}\` 累计需 ${formatHours(cumNeed)}，超出每日 ${warnHours}h 警戒线总量（${formatHours(warnCap)}），将触发每日 >${warnHours}h 的严重加班安排以保住不逾期！`;
+      worstFeasibilityMsg = `**严重加班警告**：截至 \`${ddl}\` 累计需 ${formatHours(cumNeed)}，超出每日 ${warnHours}h 警戒线总量（${formatHours(warnCap)}），将触发 >${warnHours}h 严重加班安排以保住不逾期！`;
     } else if (cumNeed > normalCap && worstFeasibilityLevel === "none") {
       worstFeasibilityLevel = "overtime";
-      worstFeasibilityMsg = `**加班提示**：截至 \`${ddl}\` 累计需 ${formatHours(cumNeed)}，超出每日 ${normalHours}h 正常总量（${formatHours(normalCap)}），将在 ${normalHours}h–${warnHours}h 区间自动安排加班以保证所有任务不逾期。`;
+      worstFeasibilityMsg = `**加班提示**：截至 \`${ddl}\` 累计需 ${formatHours(cumNeed)}，超出正常可用工时（${formatHours(normalCap)}），将按需安排必要加班以保证所有任务不逾期。`;
     }
   }
 
@@ -675,41 +1455,14 @@ export function generateWorkPlan(
     alerts.push({ level: "warning", message: worstFeasibilityMsg });
   }
 
-  // 2. Day-by-Day Allocation (EDF Overdue Protection > Priority)
+  // 2. Day-by-Day Full Horizon Simulation (today always simulated first)
   const days: PlannedDay[] = [];
   let cursorDate = today;
   const maxDaysSpan = 180;
   let iter = 0;
 
-  // Include any past dates that have checked items so history isn't lost
-  const pastCheckedDates = Array.from(checkedByDate.keys())
-    .filter((d) => d < today)
-    .sort();
-  for (const pd of pastCheckedDates) {
-    const items = checkedByDate.get(pd) || [];
-    const wd = getWeekday(pd);
-    const doneH = roundQuarter(items.reduce((s, r) => s + r.hours, 0));
-    days.push({
-      date: pd,
-      weekday: wd,
-      weekdayLabel: WEEKDAY_CN[wd],
-      isToday: false,
-      isLastSaturday: isLastSaturdayOfMonth(pd),
-      isSaturdayWork: wd === 6,
-      holidayName: getChineseHoliday(pd),
-      completedItems: items,
-      todoItems: [],
-      scheduleSlots: [],
-      completedHours: doneH,
-      plannedHours: 0,
-      totalHours: doneH,
-      loadStatus: "normal",
-    });
-  }
-
-  // Track if we need to schedule remaining tasks
   while (
-    workingTasks.some((t) => t.remaining > 0) &&
+    (iter === 0 || workingTasks.some((t) => t.remaining > 0)) &&
     iter < maxDaysSpan
   ) {
     iter++;
@@ -718,26 +1471,67 @@ export function generateWorkPlan(
 
     const wd = getWeekday(dayDate);
     const working = isWorkingDay(dayDate, satOverrides);
-    const dayChecked = checkedByDate.get(dayDate) || [];
+    const dayChecked = dayDate === today ? checkedTodayRecords : [];
     const doneH = roundQuarter(dayChecked.reduce((s, r) => s + r.hours, 0));
 
+    // Fixed & scheduled time-locked tasks ONLY appear on their exact day when rendering today!
+    // (For future simulation days, their intervals still reserve capacity properly!)
+    const fixedOnDay = getFixedOccurrencesForDay(
+      dayDate,
+      today,
+      nowMinutes,
+      satOverrides,
+      fixedTasks,
+      completedFixed,
+      false,
+      scheduledTasks
+    );
+    const fixedForDisplay = dayDate === today ? fixedOnDay : [];
+
     if (!working) {
-      // Keep non-working day only if it already had checked records
-      if (dayChecked.length > 0) {
+      if (dayDate === today) {
+        const fixedH = roundQuarter(
+          fixedForDisplay.reduce((s, f) => s + f.hours, 0)
+        );
+        const todoItems: PlannedTodoItem[] = fixedForDisplay.map((fx) => ({
+          taskId: fx.id,
+          title: fx.title,
+          priority: "P1",
+          ddl: fx.date,
+          hours: fx.hours,
+          totalHours: fx.hours,
+          cumulativeDoneAfter: fx.hours,
+          inserted: false,
+          isFixed: fx.kind === "fixed",
+          isScheduled: fx.kind === "scheduled",
+          fixedTimeRange: `${minutesToHHMM(fx.startMin)}–${minutesToHHMM(fx.endMin)}`,
+          completed: fx.completed,
+          isOverdue: false,
+          isDueToday: true,
+        }));
         days.push({
           date: dayDate,
           weekday: wd,
           weekdayLabel: WEEKDAY_CN[wd],
-          isToday: dayDate === today,
+          isToday: true,
           isLastSaturday: isLastSaturdayOfMonth(dayDate),
           isSaturdayWork: false,
           holidayName: getChineseHoliday(dayDate),
           completedItems: dayChecked,
-          todoItems: [],
-          scheduleSlots: [],
+          todoItems,
+          scheduleSlots: mapTasksToScheduleSlots(
+            wd,
+            nowMinutes,
+            dayChecked,
+            todoItems,
+            fixedForDisplay,
+            doneH,
+            normalHours,
+            warnHours
+          ),
           completedHours: doneH,
-          plannedHours: 0,
-          totalHours: doneH,
+          plannedHours: fixedH,
+          totalHours: roundQuarter(doneH + fixedH),
           loadStatus: "normal",
         });
       }
@@ -745,66 +1539,109 @@ export function generateWorkPlan(
     }
 
     const remainingList = workingTasks.filter((t) => t.remaining > 0);
-    if (remainingList.length === 0) break;
+    const normalSlotToday = getNormalDayCapacity(
+      dayDate,
+      today,
+      nowMinutes,
+      normalHours,
+      doneH,
+      satOverrides,
+      fixedTasks,
+      completedFixed,
+      scheduledTasks
+    );
+    const physicalMaxToday = Math.max(
+      0,
+      roundQuarter(
+        Math.min(
+          MAX_PHYSICAL_HOURS_PER_DAY - doneH,
+          getAvailableMaxHours(
+            dayDate,
+            today,
+            nowMinutes,
+            satOverrides,
+            MAX_PHYSICAL_HOURS_PER_DAY,
+            fixedTasks,
+            completedFixed,
+            scheduledTasks
+          )
+        )
+      )
+    );
 
-    // Determine daily target hours (normal 6h, scaling up ONLY when needed to prevent overdue or handle immediate ad-hoc insertions)
-    const dueNowHours = roundQuarter(
+    const urgentTodayNeed = roundQuarter(
       remainingList
         .filter((t) => t.inserted || (t.ddl && t.ddl <= dayDate))
         .reduce((s, t) => s + t.remaining, 0)
     );
 
+    const nextDay = addDays(dayDate, 1);
     const futureDdls = Array.from(
-      new Set(remainingList.map((t) => t.ddl).filter((d) => d && d >= dayDate))
+      new Set(remainingList.map((t) => t.ddl).filter((d) => d && d > dayDate))
     ).sort();
 
-    let requiredTotalToday = normalHours;
-    if (dueNowHours + doneH > requiredTotalToday) {
-      requiredTotalToday = dueNowHours + doneH;
-    }
+    let neededExtraOvertime = Math.max(
+      0,
+      roundQuarter(urgentTodayNeed - normalSlotToday)
+    );
 
-    // Check lookahead pace for every future deadline
     for (const ddl of futureDdls) {
       const cumNeed = roundQuarter(
         remainingList
           .filter((t) => t.ddl && t.ddl <= ddl)
           .reduce((s, t) => s + t.remaining, 0)
       );
-      const wDays = countWorkingDaysInclusive(dayDate, ddl, satOverrides);
-      if (wDays > 0) {
-        const paceNeeded = ceilQuarter((cumNeed + doneH) / wDays);
-        if (paceNeeded > requiredTotalToday) {
-          requiredTotalToday = paceNeeded;
+      const futureNormCap = sumNormalCapacityRange(
+        nextDay,
+        ddl,
+        today,
+        nowMinutes,
+        normalHours,
+        0,
+        satOverrides,
+        fixedTasks,
+        completedFixed,
+        scheduledTasks
+      );
+      const totalNormWithToday = roundQuarter(normalSlotToday + futureNormCap);
+      if (cumNeed > totalNormWithToday) {
+        const deficit = roundQuarter(cumNeed - totalNormWithToday);
+        const wDays = Math.max(
+          1,
+          countWorkingDaysWithCapacity(
+            dayDate,
+            ddl,
+            today,
+            nowMinutes,
+            MAX_PHYSICAL_HOURS_PER_DAY,
+            satOverrides,
+            fixedTasks,
+            completedFixed,
+            scheduledTasks
+          )
+        );
+        const spreadExtra = ceilQuarter(deficit / wDays);
+        if (spreadExtra > neededExtraOvertime) {
+          neededExtraOvertime = spreadExtra;
         }
       }
     }
 
-    // Cap at physical max per day so excess spills cleanly to next day
-    const cappedTotalToday = Math.min(
-      MAX_PHYSICAL_HOURS_PER_DAY,
-      roundQuarter(requiredTotalToday)
-    );
-    let slotLeft = Math.max(0, roundQuarter(cappedTotalToday - doneH));
+    const allowOvertimeToday = neededExtraOvertime > 0;
+    const startFromMin = dayDate === today ? nowMinutes : 0;
+    const rawDayWindows = buildDayTimeWindows(wd, startFromMin, fixedOnDay);
+    const allowedWindows = allowOvertimeToday
+      ? rawDayWindows
+      : rawDayWindows.filter((w) => !w.isOvertime);
+    const windowCursor = createWindowCursor(allowedWindows);
 
-    // Also compute cumulative normal-capacity pressure AFTER today:
-    // Any deadline D where total remaining for ddl <= D exceeds futureNormalCap(dayDate+1 .. D)
-    // MUST make progress today (deficit > 0) -> strictly outranks safe higher-priority tasks!
-    const nextDay = addDays(dayDate, 1);
-    const criticalCutoffDdls = new Map<string, number>();
-    for (const ddl of futureDdls) {
-      const cumNeed = roundQuarter(
-        remainingList
-          .filter((t) => t.ddl && t.ddl <= ddl)
-          .reduce((s, t) => s + t.remaining, 0)
-      );
-      const futureCap =
-        countWorkingDaysInclusive(nextDay, ddl, satOverrides) * normalHours;
-      if (cumNeed > futureCap) {
-        criticalCutoffDdls.set(ddl, roundQuarter(cumNeed - futureCap));
-      }
-    }
-
-    const earliestCriticalDdl = Array.from(criticalCutoffDdls.keys()).sort()[0];
+    let slotLeft =
+      remainingList.length > 0
+        ? Math.min(
+            physicalMaxToday,
+            roundQuarter(normalSlotToday + neededExtraOvertime)
+          )
+        : 0;
 
     const todoItems: PlannedTodoItem[] = [];
 
@@ -812,31 +1649,32 @@ export function generateWorkPlan(
       const pool = workingTasks.filter((t) => t.remaining > 0);
       if (pool.length === 0) return null;
 
-      // Recompute live remaining critical deficit so once urgent cohort is safe,
-      // remaining daily budget flows to highest priority (or inserted urgent) tasks!
       let activeCriticalDdl: string | null = null;
-      if (earliestCriticalDdl) {
-        for (const ddl of futureDdls) {
-          const cumNeedNow = roundQuarter(
-            pool
-              .filter((t) => t.ddl && t.ddl <= ddl)
-              .reduce((s, t) => s + t.remaining, 0)
-          );
-          const futureCap =
-            countWorkingDaysInclusive(nextDay, ddl, satOverrides) * normalHours;
-          if (cumNeedNow > futureCap) {
-            activeCriticalDdl = ddl;
-            break;
-          }
+      for (const ddl of futureDdls) {
+        const cumNeedNow = roundQuarter(
+          pool
+            .filter((t) => t.ddl && t.ddl <= ddl)
+            .reduce((s, t) => s + t.remaining, 0)
+        );
+        const futureCap = sumNormalCapacityRange(
+          nextDay,
+          ddl,
+          today,
+          nowMinutes,
+          normalHours,
+          0,
+          satOverrides,
+          fixedTasks,
+          completedFixed,
+          scheduledTasks
+        );
+        if (cumNeedNow > futureCap) {
+          activeCriticalDdl = ddl;
+          break;
         }
       }
 
       const scored = pool.map((t) => {
-        // Tier -1: ⚡ 临时插单 (Ad-hoc urgent insertion) — ABSOLUTE HIGHEST PRIORITY, overrides everything!
-        // Tier 0: Already overdue (ddl < dayDate)
-        // Tier 1: Due today (ddl === dayDate)
-        // Tier 2: Must progress today to avoid future overdue (ddl <= activeCriticalDdl)
-        // Tier 3: Safe tasks (Priority > DDL > clean fit)
         let tier = 3;
         if (t.inserted) {
           tier = -1;
@@ -859,7 +1697,6 @@ export function generateWorkPlan(
       scored.sort((a, b) => {
         if (a.tier !== b.tier) return a.tier - b.tier;
         if (a.tier === -1) {
-          // Multiple ad-hoc insertions: priority -> earliest DDL -> smaller remaining
           if (PRIORITY_RANK[a.t.priority] !== PRIORITY_RANK[b.t.priority]) {
             return PRIORITY_RANK[a.t.priority] - PRIORITY_RANK[b.t.priority];
           }
@@ -871,7 +1708,6 @@ export function generateWorkPlan(
           return a.t.remaining - b.t.remaining;
         }
         if (a.tier <= 2) {
-          // Overdue-critical tiers: Earliest DDL strictly FIRST!
           if (a.t.ddl !== b.t.ddl) return a.t.ddl.localeCompare(b.t.ddl);
           if (PRIORITY_RANK[a.t.priority] !== PRIORITY_RANK[b.t.priority]) {
             return PRIORITY_RANK[a.t.priority] - PRIORITY_RANK[b.t.priority];
@@ -879,7 +1715,6 @@ export function generateWorkPlan(
           return a.t.remaining - b.t.remaining;
         }
 
-        // Tier 3 (safely non-overdue): Priority -> DDL -> clean-fit
         if (PRIORITY_RANK[a.t.priority] !== PRIORITY_RANK[b.t.priority]) {
           return PRIORITY_RANK[a.t.priority] - PRIORITY_RANK[b.t.priority];
         }
@@ -896,9 +1731,15 @@ export function generateWorkPlan(
     };
 
     while (slotLeft > 0) {
-      const next = pickNextTask(slotLeft);
+      const windowAvailHours = floorQuarter(
+        getRemainingCursorMinutes(windowCursor) / 60
+      );
+      const effectiveAvail = roundQuarter(Math.min(slotLeft, windowAvailHours));
+      if (effectiveAvail <= 0) break;
+
+      const next = pickNextTask(effectiveAvail);
       if (!next) break;
-      const take = roundQuarter(Math.min(next.remaining, slotLeft));
+      const take = roundQuarter(Math.min(next.remaining, effectiveAvail));
       if (take <= 0) break;
 
       next.remaining = roundQuarter(next.remaining - take);
@@ -907,7 +1748,6 @@ export function generateWorkPlan(
         next.finishDate = dayDate;
       }
 
-      // Merge if same task already added to today's list
       const existingItem = todoItems.find((x) => x.taskId === next.id);
       if (existingItem) {
         existingItem.hours = roundQuarter(existingItem.hours + take);
@@ -922,30 +1762,68 @@ export function generateWorkPlan(
           totalHours: next.hours,
           cumulativeDoneAfter: next.doneHours,
           inserted: Boolean(next.inserted),
+          completed: false,
           isOverdue: Boolean(next.ddl && dayDate > next.ddl),
           isDueToday: Boolean(next.ddl && dayDate === next.ddl),
         });
       }
 
       slotLeft = roundQuarter(slotLeft - take);
+      advanceWindowCursor(windowCursor, Math.round(take * 60));
+
+      // Account for 15-minute post-task break (when >= 1.5h and more tasks follow)
+      // AND the 20-minute end-of-core-session buffer so fragmented tasks NEVER start in the last <= 20 min!
+      const moreTasksWaiting =
+        slotLeft > 0 && workingTasks.some((t) => t.remaining > 0);
+      advanceWindowCursorBreak(
+        windowCursor,
+        take >= 1.5 && moreTasksWaiting
+      );
+    }
+
+    // Add fixed routine & scheduled time-locked items ONLY for today's display (fixedForDisplay)
+    for (const fx of fixedForDisplay) {
+      todoItems.push({
+        taskId: fx.id,
+        title: fx.title,
+        priority: "P1",
+        ddl: fx.date,
+        hours: fx.hours,
+        totalHours: fx.hours,
+        cumulativeDoneAfter: fx.hours,
+        inserted: false,
+        isFixed: fx.kind === "fixed",
+        isScheduled: fx.kind === "scheduled",
+        fixedTimeRange: `${minutesToHHMM(fx.startMin)}–${minutesToHHMM(fx.endMin)}`,
+        completed: fx.completed,
+        isOverdue: false,
+        isDueToday: true,
+      });
     }
 
     const plannedH = roundQuarter(todoItems.reduce((s, i) => s + i.hours, 0));
     const totalH = roundQuarter(doneH + plannedH);
-    const loadStatus: DayLoadStatus =
-      totalH > warnHours
-        ? "severe"
-        : totalH > normalHours
-          ? "overtime"
-          : "normal";
 
     const scheduleSlots = mapTasksToScheduleSlots(
       wd,
+      startFromMin,
       dayChecked,
       todoItems,
+      fixedForDisplay,
+      doneH,
       normalHours,
-      warnHours
+      warnHours,
+      allowOvertimeToday
     );
+
+    const hasOvertimeSlot = scheduleSlots.some((s) => s.isOvertime);
+    const hasSevereSlot = scheduleSlots.some((s) => s.isSevere);
+    const loadStatus: DayLoadStatus =
+      totalH > warnHours || hasSevereSlot
+        ? "severe"
+        : totalH > normalHours || hasOvertimeSlot
+          ? "overtime"
+          : "normal";
 
     days.push({
       date: dayDate,
@@ -965,34 +1843,23 @@ export function generateWorkPlan(
     });
   }
 
-  // Ensure any date >= today that had checked [x] items isn't dropped when all tasks finish
-  const scheduledDateSet = new Set(days.map((d) => d.date));
-  const extraCheckedDates = Array.from(checkedByDate.keys())
-    .filter((d) => d >= today && !scheduledDateSet.has(d))
-    .sort();
-  for (const ed of extraCheckedDates) {
-    const items = checkedByDate.get(ed) || [];
-    const wd = getWeekday(ed);
-    const doneH = roundQuarter(items.reduce((s, r) => s + r.hours, 0));
-    days.push({
-      date: ed,
-      weekday: wd,
-      weekdayLabel: WEEKDAY_CN[wd],
-      isToday: ed === today,
-      isLastSaturday: isLastSaturdayOfMonth(ed),
-      isSaturdayWork: wd === 6 && satOverrides[ed] === true,
-      holidayName: getChineseHoliday(ed),
-      completedItems: items,
+  const todayDay: PlannedDay =
+    days.find((d) => d.isToday) || {
+      date: today,
+      weekday: getWeekday(today),
+      weekdayLabel: WEEKDAY_CN[getWeekday(today)],
+      isToday: true,
+      isLastSaturday: isLastSaturdayOfMonth(today),
+      isSaturdayWork: false,
+      holidayName: getChineseHoliday(today),
+      completedItems: checkedTodayRecords,
       todoItems: [],
-      scheduleSlots: mapTasksToScheduleSlots(wd, items, [], normalHours, warnHours),
-      completedHours: doneH,
+      scheduleSlots: [],
+      completedHours: alreadyDoneToday,
       plannedHours: 0,
-      totalHours: doneH,
-      loadStatus:
-        doneH > warnHours ? "severe" : doneH > normalHours ? "overtime" : "normal",
-    });
-  }
-  days.sort((a, b) => a.date.localeCompare(b.date));
+      totalHours: alreadyDoneToday,
+      loadStatus: "normal",
+    };
 
   // 3. Detect any tasks that ended up finishing after their DDL
   const overdueFinished = workingTasks.filter(
@@ -1010,7 +1877,7 @@ export function generateWorkPlan(
     });
   }
 
-  // 4. Detect upcoming month-end Saturdays (within next 35 days or planning horizon)
+  // 4. Detect upcoming month-end Saturdays
   const horizonEnd =
     days.length > 0
       ? days[days.length - 1].date > addDays(today, 35)
@@ -1052,21 +1919,25 @@ export function generateWorkPlan(
 
   const taskProgress: WorkPlanResult["taskProgress"] = {};
   for (const t of workingTasks) {
-    const origDone = roundQuarter(
-      (doneByTaskId.get(t.id) || 0) +
-        (doneByTaskId.has(t.id) ? 0 : doneByTitle.get(t.title.trim()) || 0)
-    );
+    const origDone = t.completed
+      ? t.hours
+      : roundQuarter(doneByTitleToday.get(t.title.trim()) || 0);
     taskProgress[t.id] = {
       doneHours: Math.min(t.hours, origDone),
-      remainingHours: Math.max(0, roundQuarter(t.hours - origDone)),
+      remainingHours: t.completed
+        ? 0
+        : Math.max(0, roundQuarter(t.hours - origDone)),
       finishDate: t.finishDate,
       willOverdue: Boolean(t.ddl && t.finishDate && t.finishDate > t.ddl),
+      completed: Boolean(t.completed || origDone >= t.hours),
     };
   }
 
   return {
     today,
+    nowMinutes,
     days,
+    todayDay,
     alerts,
     pendingLastSaturdays,
     upcomingSaturday,
@@ -1075,17 +1946,13 @@ export function generateWorkPlan(
 }
 
 // ============================================================================
-// Markdown Serialization & Round-Trip Extraction Helpers (Zero HTML Comments!)
+// Markdown Serialization & Round-Trip Extraction Helpers (Today-Only View!)
 // ============================================================================
 
 const HEADING_TODO = "## 每日待办事项";
 const HEADING_SCHEDULE = "## 每日日程时间表";
 const HEADING_TABLE = "## 任务总表";
 
-/**
- * Extract already checked [x] todo items from the existing Markdown document
- * so re-planning preserves completed work and deducts completed hours.
- */
 export function extractCheckedRecordsFromMarkdown(
   markdown: string
 ): CheckedRecord[] {
@@ -1112,17 +1979,25 @@ export function extractCheckedRecordsFromMarkdown(
 
     const body = checkedMatch[1];
     let hours = 0;
-    const todayHrMatch = /[（(]\s*今日\s*([0-9]+(?:\.[0-9]+)?)h/.exec(body);
-    if (todayHrMatch) {
-      hours = Number(todayHrMatch[1]) || 0;
+    const parseDur = (seg: string): number => {
+      const hm = /([0-9]+)h\s*([0-9]+)m/i.exec(seg);
+      if (hm) return roundQuarter(Number(hm[1]) + Number(hm[2]) / 60);
+      const h = /([0-9]+(?:\.[0-9]+)?)h/i.exec(seg);
+      if (h) return roundQuarter(Number(h[1]));
+      const m = /([0-9]+)\s*分钟/.exec(seg);
+      if (m) return roundQuarter(Number(m[1]) / 60);
+      return 0;
+    };
+    const todaySegMatch = /[（(]\s*今日\s*([^/·）)]+)/.exec(body);
+    if (todaySegMatch) {
+      hours = parseDur(todaySegMatch[1]);
     } else {
-      const simpleHrMatch = /[（(]\s*([0-9]+(?:\.[0-9]+)?)h\s*[）)]/.exec(body);
-      if (simpleHrMatch) {
-        hours = Number(simpleHrMatch[1]) || 0;
+      const parenMatch = /[（(]([^）)]+)[）)]/.exec(body);
+      if (parenMatch) {
+        hours = parseDur(parenMatch[1]);
       }
     }
 
-    // Prefer bolded task title **...** generated by the planner
     const boldTitleMatch = /\*\*([^*]+)\*\*/.exec(body);
     const cleanTitle = boldTitleMatch
       ? boldTitleMatch[1].trim()
@@ -1131,7 +2006,9 @@ export function extractCheckedRecordsFromMarkdown(
           .replace(/\[P[0-3]\]/gi, "")
           .replace(/@ddl\(\d{4}-\d{2}-\d{2}\)/gi, "")
           .replace(/⚡\s*临时插单/g, "")
-          .replace(/[（(][^）)]*h[^）)]*[）)]/g, "")
+          .replace(/📌\s*固定/g, "")
+          .replace(/⏰\s*定点/g, "")
+          .replace(/[（(][^）)]*(?:h|分钟)[^）)]*[）)]/g, "")
           .replace(/`无DDL`/g, "")
           .replace(/⚠️[^\s]*/g, "")
           .replace(/🚨[^\s]*/g, "")
@@ -1151,7 +2028,7 @@ export function extractCheckedRecordsFromMarkdown(
 
 function renderAlertsMarkdown(plan: WorkPlanResult): string {
   if (plan.alerts.length === 0) {
-    return `> [!TIP] 排期状态正常\n> 所有未完成任务均可在每日正常工时内按期完成，无逾期风险。`;
+    return `> [!TIP] 排期状态正常\n> 今日排期已按当前时间（${minutesToHHMM(plan.nowMinutes)}）动态规划，无需加班、无逾期风险。`;
   }
 
   return plan.alerts
@@ -1174,8 +2051,7 @@ function renderAlertsMarkdown(plan: WorkPlanResult): string {
 }
 
 function formatDayHeadingTag(day: PlannedDay): string {
-  const tags: string[] = [day.weekdayLabel];
-  if (day.isToday) tags.push("今天");
+  const tags: string[] = [day.weekdayLabel, "今天"];
   if (day.isLastSaturday && day.isSaturdayWork) tags.push("月末周六·工作");
   else if (day.isSaturdayWork) tags.push("周六·加班工作");
   if (day.holidayName) tags.push(day.holidayName);
@@ -1187,98 +2063,143 @@ function formatLoadBadge(day: PlannedDay, config: PlannerConfig): string {
     return `🚨 严重警告 ${formatHours(day.totalHours)}（已超 ${config.warnHours}h 警戒线，需加班）`;
   }
   if (day.loadStatus === "overtime") {
-    return `⚠️ 加班提示 ${formatHours(day.totalHours)}（超 ${config.normalHours}h 正常工时，${config.warnHours}h 内）`;
+    return `⚠️ 加班提示 ${formatHours(day.totalHours)}（含必要加班以防逾期）`;
   }
   return `✅ 正常 ${formatHours(day.totalHours)}`;
 }
 
+/**
+ * Render TODAY ONLY in 每日待办事项!
+ */
 function renderTodoSectionMarkdown(
   plan: WorkPlanResult,
   config: PlannerConfig
 ): string {
-  if (plan.days.length === 0) {
-    return `_当前所有任务已完成 🎉，可在下方「任务总表」添加新任务后点击「生成 / 更新每日计划」。_`;
+  const day = plan.todayDay;
+  const header = `### ${day.date}（${formatDayHeadingTag(day)}） · ${formatLoadBadge(day, config)}`;
+  const lines: string[] = [];
+
+  for (const c of day.completedItems) {
+    lines.push(c.rawLine);
   }
 
-  const blocks: string[] = [];
-
-  for (const day of plan.days) {
-    if (day.completedItems.length === 0 && day.todoItems.length === 0) {
+  for (const item of day.todoItems) {
+    const checkMark = item.completed ? "x" : " ";
+    if (item.isFixed) {
+      lines.push(
+        `- [${checkMark}] 📌固定 **${item.title}**（${formatHours(item.hours)} · ${item.fixedTimeRange || ""}）`
+      );
       continue;
     }
-    const header = `### ${day.date}（${formatDayHeadingTag(day)}） · ${formatLoadBadge(day, config)}`;
-    const lines: string[] = [];
-
-    for (const c of day.completedItems) {
-      lines.push(c.rawLine);
-    }
-
-    for (const item of day.todoItems) {
-      const insertTag = item.inserted ? "⚡临时插单 " : "";
-      const progressText =
-        item.hours < item.totalHours
-          ? `今日 ${formatHours(item.hours)} / 累计 ${formatHours(item.cumulativeDoneAfter)} / 共 ${formatHours(item.totalHours)}`
-          : `${formatHours(item.hours)}`;
-      const statusTag = item.isOverdue
-        ? " 🚨预计逾期"
-        : item.isDueToday
-          ? " 🔥今日截止"
-          : "";
-      const ddlTag = item.ddl ? ` @ddl(${item.ddl})` : " `无DDL`";
+    if (item.isScheduled) {
       lines.push(
-        `- [ ] [${item.priority}] ${insertTag}**${item.title}**（${progressText}）${ddlTag}${statusTag}`
+        `- [${checkMark}] ⏰定点 **${item.title}**（${formatHours(item.hours)} · ${item.fixedTimeRange || ""}）`
       );
+      continue;
     }
-
-    blocks.push(`${header}\n\n${lines.join("\n")}`);
+    const insertTag = item.inserted ? "⚡临时插单 " : "";
+    const targetPct =
+      item.totalHours > 0
+        ? Math.min(
+            100,
+            Math.round((item.cumulativeDoneAfter / item.totalHours) * 100)
+          )
+        : 100;
+    const progressText =
+      item.hours < item.totalHours
+        ? `今日 ${formatHours(item.hours)} / 共 ${formatHours(item.totalHours)} · ${targetPct}%`
+        : `${formatHours(item.hours)}`;
+    const statusTag = item.isOverdue
+      ? " 🚨预计逾期"
+      : item.isDueToday
+        ? " 🔥今日截止"
+        : "";
+    const ddlTag = item.ddl ? ` @ddl(${item.ddl})` : " `无DDL`";
+    lines.push(
+      `- [${checkMark}] [${item.priority}] ${insertTag}**${item.title}**（${progressText}）${ddlTag}${statusTag}`
+    );
   }
 
-  return blocks.join("\n\n");
+  if (lines.length === 0) {
+    return `${header}\n\n_今日暂无待办安排 🎉（其余任务已顺延至后续工作日，可在下方「任务总表」查看预计完成日期）。_`;
+  }
+
+  return `${header}\n\n${lines.join("\n")}`;
 }
 
+/**
+ * Render TODAY ONLY in 每日日程时间表 with rightmost "完成" checkbox column (☐ / ☑)
+ * and per-slot cumulative progress pills (e.g. `至 33% (1/3h)`) for multi-slot / cross-day tasks!
+ */
 function renderScheduleSectionMarkdown(
   plan: WorkPlanResult,
   config: PlannerConfig
 ): string {
-  const scheduledDays = plan.days.filter((d) => d.scheduleSlots.length > 0);
-  if (scheduledDays.length === 0) {
-    return `_暂无待排程的任务时间段。_`;
+  const day = plan.todayDay;
+  const header = `### ${day.date}（${formatDayHeadingTag(day)}） · 共 ${formatHours(day.totalHours)}`;
+
+  if (day.scheduleSlots.length === 0) {
+    return `${header}\n\n_今日当前时刻之后暂无待排程的工作时段。_`;
   }
 
-  const blocks: string[] = [];
+  const slotCountByTaskId = new Map<string, number>();
+  for (const s of day.scheduleSlots) {
+    if (s.taskId && s.slotLabel !== "已完成" && s.slotLabel !== "休息") {
+      slotCountByTaskId.set(
+        s.taskId,
+        (slotCountByTaskId.get(s.taskId) || 0) + 1
+      );
+    }
+  }
 
-  for (const day of scheduledDays) {
-    const header = `### ${day.date}（${formatDayHeadingTag(day)}） · 共 ${formatHours(day.totalHours)}`;
-    const rows = day.scheduleSlots.map((slot) => {
-      if (slot.slotLabel === "休息") {
-        const mins = slot.breakMinutes || 15;
-        return `| ${slot.start}–${slot.end} | ${mins}分钟 | ${slot.title} | - | 任务间休息 |`;
+  const rows = day.scheduleSlots.map((slot) => {
+    if (slot.slotLabel === "休息") {
+      const mins = slot.breakMinutes || 15;
+      return `| ${slot.start}–${slot.end} | ${mins}分钟 | ${slot.title} | - | 任务间休息 | - |`;
+    }
+    const doneMark = slot.completed ? "☑" : "☐";
+    if (slot.slotLabel === "已完成") {
+      return `| 已完成 | ${formatHours(slot.hours)} | ${slot.title} | - | ✅ 已完成 | ☑ |`;
+    }
+    if (slot.slotLabel === "固定日程") {
+      return `| ${slot.start}–${slot.end} | ${formatHours(slot.hours)} | ${slot.title} | - | 📌 固定日程 | ${doneMark} |`;
+    }
+    if (slot.slotLabel === "定点任务") {
+      return `| ${slot.start}–${slot.end} | ${formatHours(slot.hours)} | ${slot.title} | - | ⏰ 定点任务 | ${doneMark} |`;
+    }
+    const note =
+      slot.slotLabel === "严重加班"
+        ? "🚨 严重加班（>8h）"
+        : slot.slotLabel === "加班"
+          ? "⚠️ 加班时段"
+          : slot.slotLabel;
+
+    let displayTitle = slot.title;
+    if (
+      slot.taskTotalHours &&
+      slot.taskCumulativeHours !== undefined &&
+      slot.taskProgressPct !== undefined
+    ) {
+      const isSplitOrPartial =
+        (slotCountByTaskId.get(slot.taskId) || 0) > 1 ||
+        slot.taskCumulativeHours < slot.taskTotalHours ||
+        slot.hours < slot.taskTotalHours;
+      if (isSplitOrPartial) {
+        displayTitle = `${slot.title} \`${slot.taskProgressPct}%\``;
       }
-      const note =
-        slot.slotLabel === "严重加班"
-          ? "🚨 严重加班（>8h）"
-          : slot.slotLabel === "加班"
-            ? "⚠️ 加班时段"
-            : slot.slotLabel === "已完成"
-              ? "✅ 已完成"
-              : slot.slotLabel;
-      const prio = slot.slotLabel === "已完成" ? "-" : `[${slot.priority}]`;
-      return `| ${slot.start}–${slot.end} | ${formatHours(slot.hours)} | ${slot.title} | ${prio} | ${note} |`;
-    });
+    }
 
-    const warnLine =
-      day.loadStatus === "severe"
-        ? `\n\n> [!CAUTION] 当日超负荷提醒\n> 今日排期合计 **${formatHours(day.totalHours)}**，已超过 **${config.warnHours}h** 严重警戒线，晚间已安排加班时段，建议评估是否调整截止日期或寻求协助。`
-        : day.loadStatus === "overtime"
-          ? `\n\n> [!WARNING] 当日加班提醒\n> 今日排期合计 **${formatHours(day.totalHours)}**，超出 **${config.normalHours}h** 正常工时（在 ${config.warnHours}h 内），已自动启用晚间时段以保证任务不逾期。`
-          : "";
+    return `| ${slot.start}–${slot.end} | ${formatHours(slot.hours)} | ${displayTitle} | [${slot.priority || "P1"}] | ${note} | ${doneMark} |`;
+  });
 
-    blocks.push(
-      `${header}\n\n| 时间段 | 时长 | 任务内容 | 优先级 | 时段说明 |\n| :---: | :---: | :--- | :---: | :---: |\n${rows.join("\n")}${warnLine}`
-    );
-  }
+  const warnLine =
+    day.loadStatus === "severe"
+      ? `\n\n> [!CAUTION] 当日超负荷提醒\n> 今日排期合计 **${formatHours(day.totalHours)}**，已超过 **${config.warnHours}h** 严重警戒线，晚间已安排加班时段，建议评估是否调整截止日期或寻求协助。`
+      : day.loadStatus === "overtime"
+        ? `\n\n> [!WARNING] 当日加班提醒\n> 为保证临期任务不逾期，今日已安排必要加班时段（合计 **${formatHours(day.totalHours)}**）。`
+        : "";
 
-  return blocks.join("\n\n");
+  return `${header}\n\n| 时间段 | 时长 | 任务内容 | 优先级 | 时段说明 | 完成 |\n| :---: | :---: | :--- | :---: | :---: | :---: |\n${rows.join("\n")}${warnLine}`;
 }
 
 export function computePlanSignature(
@@ -1290,6 +2211,26 @@ export function computePlanSignature(
   const normSat = Object.keys(config.satOverrides || {})
     .sort()
     .map((k) => [k, Boolean(config.satOverrides[k])]);
+  const normFixed = (config.fixedTasks || []).map((f) => [
+    f.id,
+    Boolean(f.enabled),
+    f.title.trim(),
+    f.recurrence,
+    f.startTime,
+    f.endTime,
+    f.anchorDate || "",
+  ]);
+  const normScheduled = (config.scheduledTasks || []).map((st) => [
+    st.id,
+    st.title.trim(),
+    st.date,
+    st.startTime,
+    st.endTime,
+    Boolean(st.completed),
+  ]);
+  const normDoneFixed = Object.keys(config.completedFixed || {})
+    .filter((k) => config.completedFixed[k])
+    .sort();
   const normTasks = (config.tasks || [])
     .filter((t) => t.title.trim().length > 0 && t.hours > 0)
     .map((t) => [
@@ -1299,33 +2240,43 @@ export function computePlanSignature(
       (t.ddl || "").trim(),
       roundQuarter(t.hours),
       Boolean(t.inserted),
+      Boolean(t.completed),
     ]);
   const normChecked = checkedRecords
     .map((r) => [r.date, r.title.trim(), roundQuarter(r.hours)])
-    .sort((a, b) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1])));
+    .sort(
+      (a, b) =>
+        String(a[0]).localeCompare(String(b[0])) ||
+        String(a[1]).localeCompare(String(b[1]))
+    );
   return JSON.stringify({
     today,
     n: Number(config.normalHours) || 6,
     w: Number(config.warnHours) || 8,
     s: normSat,
+    sc: normScheduled,
+    f: normFixed,
+    df: normDoneFixed,
     t: normTasks,
     c: normChecked,
   });
 }
 
-/**
- * Rebuild a complete Todo Planner document (pure clean Markdown, zero HTML comments)
- * while preserving checked [x] items and any custom title/trailing notes.
- */
 export function buildOrUpdatePlannerMarkdown(
   config: PlannerConfig,
   existingMarkdown?: string,
-  todayOverride?: string
+  todayOverride?: string,
+  nowMinutesOverride?: number
 ): { markdown: string; plan: WorkPlanResult } {
   const checked = existingMarkdown
     ? extractCheckedRecordsFromMarkdown(existingMarkdown)
     : [];
-  const plan = generateWorkPlan(config, checked, todayOverride);
+  const plan = generateWorkPlan(
+    config,
+    checked,
+    todayOverride,
+    nowMinutesOverride
+  );
 
   const syncedConfig: PlannerConfig = {
     ...config,
@@ -1337,14 +2288,12 @@ export function buildOrUpdatePlannerMarkdown(
   const scheduleMd = renderScheduleSectionMarkdown(plan, syncedConfig);
   const configJson = JSON.stringify(syncedConfig, null, 2);
 
-  // Preserve custom H1 heading if user renamed it
   let titleLine = "# 工作待办与日程排期";
   if (existingMarkdown) {
     const h1Match = /^#\s+.+$/m.exec(existingMarkdown);
     if (h1Match) titleLine = h1Match[0];
   }
 
-  // Preserve any custom trailing notes user wrote after the ```todo-planner block
   let trailingNotes = "";
   if (existingMarkdown) {
     const blockMatch = /```todo-planner\r?\n[\s\S]*?```/.exec(existingMarkdown);
@@ -1383,17 +2332,100 @@ export function parsePlannerConfig(rawJson: string): PlannerConfig {
     normalHours: 6,
     warnHours: 8,
     satOverrides: {},
+    scheduledTasks: [],
+    fixedTasks: DEFAULT_FIXED_TASKS.map((f) => ({ ...f })),
+    completedFixed: {},
     tasks: [],
   };
   try {
     const parsed = JSON.parse(rawJson);
     if (!parsed || typeof parsed !== "object") return fallback;
+
+    let fixedTasks: FixedRoutineTask[];
+    if (Array.isArray(parsed.fixedTasks)) {
+      fixedTasks = parsed.fixedTasks.map(
+        (f: Record<string, unknown>, idx: number) => ({
+          id: String(f.id || `fx-${idx + 1}`),
+          enabled: typeof f.enabled === "boolean" ? f.enabled : true,
+          title: String(f.title || ""),
+          recurrence: (typeof f.recurrence === "string"
+            ? f.recurrence
+            : "weekly-end") as FixedRecurrence,
+          startTime:
+            typeof f.startTime === "string" && f.startTime.trim()
+              ? f.startTime.trim()
+              : "17:00",
+          endTime:
+            typeof f.endTime === "string" && f.endTime.trim()
+              ? f.endTime.trim()
+              : "17:30",
+          anchorDate:
+            typeof f.anchorDate === "string" && f.anchorDate.trim()
+              ? f.anchorDate.trim()
+              : undefined,
+        })
+      );
+    } else {
+      // Migrate legacy fixedRoutines if present
+      const legacy =
+        parsed.fixedRoutines && typeof parsed.fixedRoutines === "object"
+          ? (parsed.fixedRoutines as Record<string, unknown>)
+          : {};
+      fixedTasks = DEFAULT_FIXED_TASKS.map((d) => {
+        if (d.id === "fx-weekly-report" && typeof legacy.weeklyReportEnabled === "boolean") {
+          return { ...d, enabled: legacy.weeklyReportEnabled };
+        }
+        if (d.id === "fx-group-meeting") {
+          return {
+            ...d,
+            enabled:
+              typeof legacy.groupMeetingEnabled === "boolean"
+                ? legacy.groupMeetingEnabled
+                : d.enabled,
+            anchorDate:
+              typeof legacy.groupMeetingAnchorDate === "string"
+                ? legacy.groupMeetingAnchorDate
+                : d.anchorDate,
+          };
+        }
+        return { ...d };
+      });
+    }
+
+    const scheduledTasks: ScheduledTask[] = Array.isArray(parsed.scheduledTasks)
+      ? parsed.scheduledTasks.map(
+          (st: Record<string, unknown>, idx: number) => ({
+            id: String(st.id || `sc-${idx + 1}`),
+            title: String(st.title || ""),
+            date:
+              typeof st.date === "string" && st.date.trim()
+                ? st.date.trim()
+                : getTodayDateStr(),
+            startTime:
+              typeof st.startTime === "string" && st.startTime.trim()
+                ? st.startTime.trim()
+                : "14:00",
+            endTime:
+              typeof st.endTime === "string" && st.endTime.trim()
+                ? st.endTime.trim()
+                : "15:00",
+            completed: Boolean(st.completed),
+          })
+        )
+      : [];
+
     return {
       normalHours: Number(parsed.normalHours) || 6,
       warnHours: Number(parsed.warnHours) || 8,
       satOverrides:
         parsed.satOverrides && typeof parsed.satOverrides === "object"
           ? parsed.satOverrides
+          : {},
+      scheduledTasks,
+      fixedTasks,
+      completedFixed:
+        parsed.completedFixed && typeof parsed.completedFixed === "object"
+          ? parsed.completedFixed
           : {},
       tasks: Array.isArray(parsed.tasks)
         ? parsed.tasks.map((t: Record<string, unknown>, idx: number) => ({
@@ -1405,8 +2437,9 @@ export function parsePlannerConfig(rawJson: string): PlannerConfig {
               ? String(t.priority).toUpperCase()
               : "P1") as PriorityLevel,
             ddl: typeof t.ddl === "string" ? t.ddl.trim() : "",
-            hours: Math.max(0.25, Number(t.hours) || 1),
+            hours: Math.max(1 / 12, Number(t.hours) || 1),
             inserted: Boolean(t.inserted),
+            completed: Boolean(t.completed),
           }))
         : [],
       syncedSig:
@@ -1417,7 +2450,9 @@ export function parsePlannerConfig(rawJson: string): PlannerConfig {
   }
 }
 
-export function createDefaultPlannerConfig(todayOverride?: string): PlannerConfig {
+export function createDefaultPlannerConfig(
+  todayOverride?: string
+): PlannerConfig {
   const today = todayOverride || getTodayDateStr();
   const nextWorkDay = (offsetWorkDays: number): string => {
     let cur = today;
@@ -1433,6 +2468,9 @@ export function createDefaultPlannerConfig(todayOverride?: string): PlannerConfi
     normalHours: 6,
     warnHours: 8,
     satOverrides: {},
+    scheduledTasks: [],
+    fixedTasks: DEFAULT_FIXED_TASKS.map((f) => ({ ...f })),
+    completedFixed: {},
     tasks: [
       {
         id: "t1",
@@ -1441,6 +2479,7 @@ export function createDefaultPlannerConfig(todayOverride?: string): PlannerConfi
         ddl: nextWorkDay(2),
         hours: 6,
         inserted: false,
+        completed: false,
       },
       {
         id: "t2",
@@ -1449,6 +2488,7 @@ export function createDefaultPlannerConfig(todayOverride?: string): PlannerConfi
         ddl: nextWorkDay(1),
         hours: 3,
         inserted: false,
+        completed: false,
       },
       {
         id: "t3",
@@ -1457,6 +2497,7 @@ export function createDefaultPlannerConfig(todayOverride?: string): PlannerConfi
         ddl: "",
         hours: 2,
         inserted: false,
+        completed: false,
       },
     ],
   };
