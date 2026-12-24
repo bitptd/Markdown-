@@ -235,6 +235,15 @@ export const BlockId = Node.create({
 const HtmlCommentBlockView: React.FC<NodeViewProps> = ({ node }) => {
   const syntax = String(node.attrs.syntax || "html");
   const comment = String(node.attrs.comment || "");
+  // Silently hide any internal planner system comments if present in older docs
+  if (/^\s*PLANNER_[A-Z_]+\s*$/.test(comment)) {
+    return (
+      <NodeViewWrapper
+        className="html-comment-inline-hidden"
+        contentEditable={false}
+      />
+    );
+  }
   const label =
     syntax === "sanitized-script"
       ? "已安全拦截 <script> 标签（不会执行）"

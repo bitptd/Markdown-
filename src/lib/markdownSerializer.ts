@@ -211,6 +211,15 @@ function serializeBlock(node: ProseMirrorNode, indent: string): string | null {
       return `${indent}\`\`\`mermaid\n${indentedBody}\n${indent}\`\`\``;
     }
 
+    case "todoPlanner": {
+      const rawJson = String(node.attrs.rawJson || "{}").trimEnd();
+      const indentedBody = rawJson
+        .split("\n")
+        .map((l: string) => `${indent}${l}`)
+        .join("\n");
+      return `${indent}\`\`\`todo-planner\n${indentedBody}\n${indent}\`\`\``;
+    }
+
     case "mathBlock": {
       const latex = String(node.attrs.latex || "").trim();
       const delim = String(node.attrs.delim || "dollar");

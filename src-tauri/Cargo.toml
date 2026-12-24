@@ -1,6 +1,6 @@
 [package]
 name = "markdown-editor"
-version = "0.2.0"
+version = "0.2.1"
 description = "MarkDown - 极速所见即所得 Markdown 编辑器"
 authors = ["MarkDown"]
 edition = "2021"

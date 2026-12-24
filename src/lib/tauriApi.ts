@@ -35,6 +35,43 @@ export async function createNewFileInDir(
   return invoke<string>("create_new_file", { dirPath, fileName });
 }
 
+export async function createNewFolderInDir(
+  dirPath: string,
+  folderName: string
+): Promise<string> {
+  return invoke<string>("create_new_folder", { dirPath, folderName });
+}
+
+export async function copyEntryToDir(
+  sourcePath: string,
+  targetDir: string
+): Promise<string> {
+  return invoke<string>("copy_entry_to_dir", { sourcePath, targetDir });
+}
+
+export async function moveEntryToDir(
+  sourcePath: string,
+  targetDir: string
+): Promise<string> {
+  return invoke<string>("move_entry_to_dir", { sourcePath, targetDir });
+}
+
+export async function importExternalEntries(
+  sourcePaths: string[],
+  targetDir: string
+): Promise<string[]> {
+  return invoke<string[]>("import_external_entries", { sourcePaths, targetDir });
+}
+
+export async function isDirectoryPath(path: string): Promise<boolean> {
+  if (!isTauriEnv()) return false;
+  return invoke<boolean>("is_directory_path", { path });
+}
+
+export async function revealInExplorer(path: string): Promise<void> {
+  return invoke<void>("reveal_in_explorer", { path });
+}
+
 export async function deleteFilePath(path: string): Promise<void> {
   return invoke<void>("delete_file", { path });
 }

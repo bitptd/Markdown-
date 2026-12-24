@@ -1314,6 +1314,10 @@ function createMarkdownParser(): MarkdownIt {
       const latex = token.content.replace(/\n$/, "");
       return `<div data-type="math-block" data-latex="${escapeHtmlAttr(latex)}" data-delim="fence"></div>\n`;
     }
+    if (info === "todo-planner") {
+      const rawJson = token.content.replace(/\n$/, "");
+      return `<div data-type="todo-planner" data-config="${escapeHtmlAttr(rawJson)}"></div>\n`;
+    }
     const langAttr = info ? ` class="language-${escapeHtmlAttr(info)}"` : "";
     return `<pre><code${langAttr}>${escapeHtmlText(token.content.replace(/\n$/, ""))}</code></pre>\n`;
   };

@@ -211,6 +211,219 @@ fn create_new_file(dir_path: String, file_name: String) -> Result<String, String
 }
 
 #[tauri::command]
+fn create_new_folder(dir_path: String, folder_name: String) -> Result<String, String> {
+    let trimmed = folder_name.trim();
+    if trimmed.is_empty() {
+        return Err("文件夹名不能为空".to_string());
+    }
+    let target = PathBuf::from(&dir_path).join(trimmed);
+    if target.exists() {
+        return Err("文件夹已存在".to_string());
+    }
+    fs::create_dir_all(&target).map_err(|e| format!("创建文件夹失败: {}", e))?;
+    Ok(normalize_path_string(&target))
+}
+
+fn is_same_or_descendant(parent: &Path, candidate: &Path) -> bool {
+    let p_norm = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let c_norm = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    c_norm == p_norm || c_norm.starts_with(&p_norm)
+}
+
+fn unique_dest_path(target_dir: &Path, file_name: &str, is_dir: bool) -> PathBuf {
+    let initial = target_dir.join(file_name);
+    if !initial.exists() {
+        return initial;
+    }
+    let (stem, ext) = if is_dir {
+        (file_name.to_string(), String::new())
+    } else {
+        match file_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{}", e)),
+            _ => (file_name.to_string(), String::new()),
+        }
+    };
+
+    let first_copy = target_dir.join(format!("{} copy{}", stem, ext));
+    if !first_copy.exists() {
+        return first_copy;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = target_dir.join(format!("{} copy {}{}", stem, idx, ext));
+        if !candidate.exists() {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("无法创建目标目录: {}", e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("无法读取源目录: {}", e))?;
+    for entry in entries.flatten() {
+        let src_child = entry.path();
+        let dst_child = dst.join(entry.file_name());
+        if src_child.is_dir() {
+            copy_dir_recursive(&src_child, &dst_child)?;
+        } else {
+            fs::copy(&src_child, &dst_child)
+                .map_err(|e| format!("复制文件失败 '{}': {}", src_child.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn copy_entry_to_dir(source_path: String, target_dir: String) -> Result<String, String> {
+    let src = PathBuf::from(&source_path);
+    let dst_dir = PathBuf::from(&target_dir);
+    if !src.exists() {
+        return Err("源文件或文件夹不存在".to_string());
+    }
+    if !dst_dir.is_dir() {
+        return Err("目标路径不是有效文件夹".to_string());
+    }
+    if src.is_dir() && is_same_or_descendant(&src, &dst_dir) {
+        return Err("不能将文件夹复制到其自身或子目录中".to_string());
+    }
+
+    let name = src
+        .file_name()
+        .ok_or_else(|| "无法获取源文件名".to_string())?
+        .to_string_lossy()
+        .to_string();
+    let dest = unique_dest_path(&dst_dir, &name, src.is_dir());
+
+    if src.is_dir() {
+        copy_dir_recursive(&src, &dest)?;
+    } else {
+        fs::copy(&src, &dest).map_err(|e| format!("复制文件失败: {}", e))?;
+    }
+
+    Ok(normalize_path_string(&dest))
+}
+
+#[tauri::command]
+fn move_entry_to_dir(source_path: String, target_dir: String) -> Result<String, String> {
+    let src = PathBuf::from(&source_path);
+    let dst_dir = PathBuf::from(&target_dir);
+    if !src.exists() {
+        return Err("源文件或文件夹不存在".to_string());
+    }
+    if !dst_dir.is_dir() {
+        return Err("目标路径不是有效文件夹".to_string());
+    }
+    if let Some(parent) = src.parent() {
+        let p_norm = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let d_norm = fs::canonicalize(&dst_dir).unwrap_or_else(|_| dst_dir.clone());
+        if p_norm == d_norm {
+            return Ok(normalize_path_string(&src));
+        }
+    }
+    if src.is_dir() && is_same_or_descendant(&src, &dst_dir) {
+        return Err("不能将文件夹移动到其自身或子目录中".to_string());
+    }
+
+    let name = src
+        .file_name()
+        .ok_or_else(|| "无法获取源文件名".to_string())?
+        .to_string_lossy()
+        .to_string();
+    let dest = dst_dir.join(&name);
+    if dest.exists() {
+        return Err(format!("目标文件夹中已存在同名项 '{}'", name));
+    }
+
+    if fs::rename(&src, &dest).is_err() {
+        // Cross-device fallback: copy then remove
+        if src.is_dir() {
+            copy_dir_recursive(&src, &dest)?;
+            fs::remove_dir_all(&src).map_err(|e| format!("移除源目录失败: {}", e))?;
+        } else {
+            fs::copy(&src, &dest).map_err(|e| format!("移动文件失败: {}", e))?;
+            fs::remove_file(&src).map_err(|e| format!("移除源文件失败: {}", e))?;
+        }
+    }
+
+    Ok(normalize_path_string(&dest))
+}
+
+#[tauri::command]
+fn import_external_entries(
+    source_paths: Vec<String>,
+    target_dir: String,
+) -> Result<Vec<String>, String> {
+    let dst_dir = PathBuf::from(&target_dir);
+    if !dst_dir.is_dir() {
+        return Err("目标路径不是有效文件夹".to_string());
+    }
+    let mut imported = Vec::new();
+    for sp in source_paths {
+        let src = PathBuf::from(&sp);
+        if !src.exists() {
+            continue;
+        }
+        if src.is_dir() && is_same_or_descendant(&src, &dst_dir) {
+            continue;
+        }
+        let name = match src.file_name() {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => continue,
+        };
+        let dest = unique_dest_path(&dst_dir, &name, src.is_dir());
+        if src.is_dir() {
+            copy_dir_recursive(&src, &dest)?;
+        } else {
+            fs::copy(&src, &dest).map_err(|e| format!("导入文件失败 '{}': {}", name, e))?;
+        }
+        imported.push(normalize_path_string(&dest));
+    }
+    Ok(imported)
+}
+
+#[tauri::command]
+fn is_directory_path(path: String) -> bool {
+    Path::new(&path).is_dir()
+}
+
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err("路径不存在".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", normalize_path_string(&target)))
+            .spawn()
+            .map_err(|e| format!("无法打开资源管理器: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("无法打开 Finder: {}", e))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = if target.is_dir() {
+            target
+        } else {
+            target.parent().unwrap_or(&target).to_path_buf()
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("无法打开文件管理器: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn delete_file(path: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
     if target.is_dir() {
@@ -731,6 +944,12 @@ pub fn run() {
             read_markdown_file,
             write_markdown_file,
             create_new_file,
+            create_new_folder,
+            copy_entry_to_dir,
+            move_entry_to_dir,
+            import_external_entries,
+            is_directory_path,
+            reveal_in_explorer,
             delete_file,
             rename_file,
             read_directory_tree,
@@ -804,6 +1023,40 @@ mod tests {
         assert!(search_res.elapsed_ms < 2000);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_workspace_file_operations() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("markdown-ws-ops-{}", nanos));
+        fs::create_dir_all(&root).unwrap();
+
+        let sub = create_new_folder(root.to_string_lossy().to_string(), "sub".to_string()).unwrap();
+        let note = create_new_file(root.to_string_lossy().to_string(), "demo".to_string()).unwrap();
+        assert!(note.ends_with("demo.md"));
+
+        // Copy twice into same dir -> demo copy.md, demo copy 2.md
+        let c1 = copy_entry_to_dir(note.clone(), root.to_string_lossy().to_string()).unwrap();
+        assert!(c1.ends_with("demo copy.md"));
+        let c2 = copy_entry_to_dir(note.clone(), root.to_string_lossy().to_string()).unwrap();
+        assert!(c2.ends_with("demo copy 2.md"));
+
+        // Move c1 into sub/
+        let moved = move_entry_to_dir(c1, sub.clone()).unwrap();
+        assert!(Path::new(&moved).exists());
+
+        // Self-copy guard on folder
+        assert!(copy_entry_to_dir(sub.clone(), sub.clone()).is_err());
+
+        // External import into sub/
+        let imported = import_external_entries(vec![c2.clone()], sub.clone()).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(Path::new(&imported[0]).exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -4,8 +4,15 @@ import {
   NodeViewWrapper,
   type NodeViewProps,
 } from "@tiptap/react";
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { CalendarClock, Flag } from "lucide-react";
+import {
+  extractTaskTitleAtPos,
+  findPlannerNodeInDoc,
+  syncPlannerTaskFieldByTitle,
+} from "../lib/plannerEditorSync";
+import { addDays, getTodayDateStr } from "../lib/workPlanner";
 
 const PRIORITY_ORDER = ["P0", "P1", "P2", "P3"] as const;
 type PriorityLevel = (typeof PRIORITY_ORDER)[number];
@@ -21,6 +28,8 @@ const PriorityBadgeView: React.FC<NodeViewProps> = ({
   node,
   updateAttributes,
   selected,
+  editor,
+  getPos,
 }) => {
   const raw = String(node.attrs.level || "P1").toUpperCase();
   const level: PriorityLevel = (
@@ -33,6 +42,24 @@ const PriorityBadgeView: React.FC<NodeViewProps> = ({
     e.stopPropagation();
     const idx = PRIORITY_ORDER.indexOf(level);
     const next = PRIORITY_ORDER[(idx + 1) % PRIORITY_ORDER.length];
+
+    // If inside a Todo Planner document, sync Priority across ALL 3 sections!
+    if (typeof getPos === "function" && findPlannerNodeInDoc(editor.state.doc)) {
+      const pos = getPos();
+      if (typeof pos === "number") {
+        const taskTitle = extractTaskTitleAtPos(editor.state.doc, pos);
+        if (
+          taskTitle &&
+          syncPlannerTaskFieldByTitle(editor, taskTitle, (t) => ({
+            ...t,
+            priority: next,
+          }))
+        ) {
+          return;
+        }
+      }
+    }
+
     updateAttributes({ level: next });
   };
 
@@ -42,7 +69,7 @@ const PriorityBadgeView: React.FC<NodeViewProps> = ({
       className={`priority-badge-node ${meta.cls} ${selected ? "is-selected" : ""}`}
       contentEditable={false}
       onClick={cyclePriority}
-      title="点击切换优先级 (P0 → P1 → P2 → P3)"
+      title="点击切换优先级 (P0 → P1 → P2 → P3，排期文档内三区自动同步)"
     >
       <Flag size={11} />
       <span>{meta.label}</span>
@@ -127,59 +154,168 @@ const DdlBadgeView: React.FC<NodeViewProps> = ({
   node,
   updateAttributes,
   selected,
+  editor,
+  getPos,
 }) => {
   const date = String(node.attrs.date || "");
-  const [editing, setEditing] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [open, setOpen] = useState(false);
+  const [popPos, setPopPos] = useState<{ left: number; top: number }>({
+    left: 0,
+    top: 0,
+  });
+  const badgeRef = useRef<HTMLSpanElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
   const status = computeDdlStatus(date);
+
+  const isPlannerDoc = Boolean(findPlannerNodeInDoc(editor.state.doc));
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        popRef.current &&
+        !popRef.current.contains(e.target as globalThis.Node) &&
+        badgeRef.current &&
+        !badgeRef.current.contains(e.target as globalThis.Node)
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    const onScroll = () => setOpen(false);
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [open]);
+
+  const applyNewDdl = (nextDate: string) => {
+    setOpen(false);
+    if (typeof getPos === "function" && isPlannerDoc) {
+      const pos = getPos();
+      if (typeof pos === "number") {
+        const taskTitle = extractTaskTitleAtPos(editor.state.doc, pos);
+        if (
+          taskTitle &&
+          syncPlannerTaskFieldByTitle(editor, taskTitle, (t) => ({
+            ...t,
+            ddl: nextDate,
+          }))
+        ) {
+          return;
+        }
+      }
+    }
+    if (nextDate) {
+      updateAttributes({ date: nextDate });
+    }
+  };
+
+  const openPicker = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    const rect = badgeRef.current?.getBoundingClientRect();
+    if (rect) {
+      const left = Math.min(
+        Math.max(12, rect.left),
+        Math.max(12, window.innerWidth - 252)
+      );
+      const top =
+        rect.bottom + 170 > window.innerHeight
+          ? Math.max(12, rect.top - 160)
+          : rect.bottom + 6;
+      setPopPos({ left, top });
+    }
+    setOpen(true);
+  };
+
+  const today = getTodayDateStr();
 
   return (
     <NodeViewWrapper
       as="span"
       className={`ddl-badge-node ${status.cls} ${selected ? "is-selected" : ""}`}
       contentEditable={false}
-      title="点击修改截止日期 (DDL)"
-      onClick={(e: React.MouseEvent) => {
-        e.stopPropagation();
-        if (!editing) {
-          setEditing(true);
-          requestAnimationFrame(() => {
-            inputRef.current?.focus();
-            try {
-              inputRef.current?.showPicker?.();
-            } catch {
-              // ignore if showPicker unsupported
-            }
-          });
-        }
-      }}
+      title="点击修改截止日期 (DDL，排期文档内三区自动同步)"
+      onClick={openPicker}
     >
-      <CalendarClock size={11} />
-      {editing ? (
-        <input
-          ref={inputRef}
-          type="date"
-          className="ddl-date-input"
-          value={date}
-          onChange={(e) => {
-            if (e.target.value) {
-              updateAttributes({ date: e.target.value });
-            }
-          }}
-          onBlur={() => setEditing(false)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === "Escape") {
-              e.preventDefault();
-              setEditing(false);
-            }
-          }}
-        />
-      ) : (
+      <span ref={badgeRef} className="ddl-badge-inner">
+        <CalendarClock size={11} />
         <span>
           DDL {date}
           {status.suffix}
         </span>
-      )}
+      </span>
+
+      {open &&
+        createPortal(
+          <div
+            ref={popRef}
+            className="ddl-picker-popover"
+            style={{ left: popPos.left, top: popPos.top }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
+            <div className="ddl-picker-quick-row">
+              <button
+                type="button"
+                className="ddl-picker-chip"
+                onClick={() => applyNewDdl(today)}
+              >
+                今天
+              </button>
+              <button
+                type="button"
+                className="ddl-picker-chip"
+                onClick={() => applyNewDdl(addDays(today, 1))}
+              >
+                明天
+              </button>
+              <button
+                type="button"
+                className="ddl-picker-chip"
+                onClick={() => applyNewDdl(addDays(today, 3))}
+              >
+                3天后
+              </button>
+              <button
+                type="button"
+                className="ddl-picker-chip"
+                onClick={() => applyNewDdl(addDays(today, 7))}
+              >
+                下周
+              </button>
+            </div>
+            <input
+              type="date"
+              className="ddl-picker-date-input"
+              value={date}
+              onChange={(e) => {
+                if (e.target.value) applyNewDdl(e.target.value);
+              }}
+            />
+            {isPlannerDoc && (
+              <button
+                type="button"
+                className="ddl-picker-none-action"
+                onClick={() => applyNewDdl("")}
+              >
+                无 Deadline（待定）
+              </button>
+            )}
+          </div>,
+          document.body
+        )}
     </NodeViewWrapper>
   );
 };

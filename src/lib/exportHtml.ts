@@ -1,6 +1,7 @@
 import katex from "katex";
 import mermaid from "mermaid";
 import { markdownToTiptapHtml } from "./markdownParser";
+import { formatHours, parsePlannerConfig } from "./workPlanner";
 import { isTauriEnv, readImageAsDataUrl } from "./tauriApi";
 import type { ThemeId } from "../types/editor";
 
@@ -159,6 +160,21 @@ export async function buildStandaloneHtml(params: {
     const date = el.getAttribute("data-date") || "";
     el.className = "ddl-export";
     el.textContent = `DDL ${date}`;
+  });
+  container.querySelectorAll('[data-type="todo-planner"]').forEach((el) => {
+    const raw = el.getAttribute("data-config") || "{}";
+    const cfg = parsePlannerConfig(raw);
+    const table = document.createElement("table");
+    const rows = cfg.tasks
+      .map(
+        (t) =>
+          `<tr><td>${t.inserted ? "⚡ " : ""}${t.title
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")}</td><td>${t.priority}</td><td>${t.ddl || "无 DDL（待定）"}</td><td>${formatHours(t.hours)}</td></tr>`
+      )
+      .join("");
+    table.innerHTML = `<thead><tr><th>任务内容</th><th>优先级</th><th>截止日期 (DDL)</th><th>预计工作量</th></tr></thead><tbody>${rows}</tbody>`;
+    el.replaceWith(table);
   });
 
   // Render inline KaTeX

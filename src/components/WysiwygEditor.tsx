@@ -67,6 +67,8 @@ import {
   TableExcelNavigation,
 } from "../extensions/TableAligned";
 import { PriorityBadge, DdlBadge } from "../extensions/TodoMeta";
+import { TodoPlannerBlock } from "../extensions/TodoPlannerBlock";
+import { TodoExtend } from "../extensions/TodoExtend";
 import { markdownToTiptapHtml } from "../lib/markdownParser";
 import {
   findProseMirrorBlockForLine,
@@ -200,6 +202,8 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
         KbdMark,
         PriorityBadge,
         DdlBadge,
+        TodoPlannerBlock,
+        TodoExtend,
         Typography,
         Placeholder.configure({
           placeholder:

@@ -20,19 +20,24 @@ import { StatusBar } from "./components/StatusBar";
 import { buildStandaloneHtml } from "./lib/exportHtml";
 import { preloadAllKatexFonts } from "./lib/katexFonts";
 import {
-  buildTodoChecklistSnippet,
-  buildTodoDocumentTemplate,
-  buildTodoTableSnippet,
+  buildDocumentTemplate,
+  type TemplateId,
 } from "./lib/templates";
 import { waitForAllMermaidRenders } from "./extensions/MermaidBlock";
 import { waitForAllLocalImages } from "./extensions/LocalImage";
 import { formatFileSize } from "./lib/outlineAndStats";
 import {
+  copyEntryToDir,
   copyImageToAssets,
   createNewFileInDir,
+  createNewFolderInDir,
+  deleteFilePath,
   exportHtmlFile,
   getStartupFiles,
+  importExternalEntries,
+  isDirectoryPath,
   isTauriEnv,
+  moveEntryToDir,
   pickExportHtmlPath,
   pickImageFile,
   pickOpenMarkdownFiles,
@@ -40,6 +45,8 @@ import {
   pickWorkspaceFolder,
   readDirectoryTree,
   readMarkdownFile,
+  renameFilePath,
+  revealInExplorer,
   writeMarkdownFile,
 } from "./lib/tauriApi";
 import {
@@ -167,6 +174,9 @@ export const App: React.FC = () => {
   });
   const [toast, setToast] = useState<string | null>(null);
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
+  const [externalDropTargetDir, setExternalDropTargetDir] = useState<
+    string | null
+  >(null);
 
   // In-document Search & Replace state
   const [searchOpen, setSearchOpen] = useState(false);
@@ -193,6 +203,11 @@ export const App: React.FC = () => {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const activeTabRef = useRef<DocumentTab | undefined>(activeTab);
   activeTabRef.current = activeTab;
+  const workspacePathRef = useRef<string | null>(workspacePath);
+  workspacePathRef.current = workspacePath;
+  const refreshTreeRef = useRef<((dir?: string | null) => Promise<void>) | null>(
+    null
+  );
   const openFileFromPathRef = useRef<
     ((filePath: string, jumpOptions?: { line: number; query?: string }) => Promise<void>) | null
   >(null);
@@ -280,6 +295,7 @@ export const App: React.FC = () => {
       showToast(`读取目录失败: ${String(err)}`);
     }
   }, [workspacePath, showToast]);
+  refreshTreeRef.current = refreshTree;
 
   const openFileFromPath = useCallback(
     async (
@@ -430,33 +446,142 @@ export const App: React.FC = () => {
         }
       });
 
-      unlistenDrop = await listen<{ paths?: string[] }>(
-        "tauri://drag-drop",
-        async (event) => {
-          const paths = event.payload?.paths || [];
-          const currentTab = activeTabRef.current;
-          for (const p of paths) {
-            if (MD_EXT_REGEX.test(p)) {
-              await openFileFromPathRef.current?.(p);
-            } else if (IMAGE_EXT_REGEX.test(p)) {
-              try {
-                const saved = await copyImageToAssets(
-                  currentTab?.filePath ?? null,
-                  p
-                );
-                if (currentTab?.mode === "wysiwyg") {
-                  wysiwygRef.current?.insertImage(saved.relativePath);
-                } else {
-                  sourceRef.current?.insertImage(saved.relativePath);
-                }
-                showToast(`已复制图片到 ${saved.relativePath}`);
-              } catch (err) {
-                showToast(`插入图片失败: ${String(err)}`);
+      let unlistenDragOver: (() => void) | undefined;
+      let unlistenDragLeave: (() => void) | undefined;
+
+      const resolveSidebarDropTarget = (pos?: {
+        x: number;
+        y: number;
+      }): { inSidebar: boolean; dirPath: string | null } => {
+        if (!pos) return { inSidebar: false, dirPath: null };
+        const dpr = window.devicePixelRatio || 1;
+        const candidates: [number, number][] =
+          dpr !== 1
+            ? [
+                [pos.x / dpr, pos.y / dpr],
+                [pos.x, pos.y],
+              ]
+            : [[pos.x, pos.y]];
+
+        for (const [cx, cy] of candidates) {
+          const el = document.elementFromPoint(cx, cy) as HTMLElement | null;
+          if (!el) continue;
+          const sidebarEl = el.closest('[data-sidebar-root="true"]');
+          if (sidebarEl) {
+            const dropEl = el.closest("[data-drop-dir]") as HTMLElement | null;
+            const dropDir =
+              dropEl?.getAttribute("data-drop-dir") ||
+              workspacePathRef.current ||
+              null;
+            return { inSidebar: true, dirPath: dropDir };
+          }
+        }
+        return { inSidebar: false, dirPath: null };
+      };
+
+      unlistenDragOver = await listen<{
+        position?: { x: number; y: number };
+      }>("tauri://drag-over", (event) => {
+        const hit = resolveSidebarDropTarget(event.payload?.position);
+        if (hit.inSidebar && hit.dirPath) {
+          setExternalDropTargetDir((prev) =>
+            prev === hit.dirPath ? prev : hit.dirPath
+          );
+        } else {
+          setExternalDropTargetDir((prev) => (prev === null ? prev : null));
+        }
+      });
+
+      unlistenDragLeave = await listen("tauri://drag-leave", () => {
+        setExternalDropTargetDir(null);
+      });
+
+      unlistenDrop = await listen<{
+        paths?: string[];
+        position?: { x: number; y: number };
+      }>("tauri://drag-drop", async (event) => {
+        setExternalDropTargetDir(null);
+        const paths = event.payload?.paths || [];
+        if (paths.length === 0) return;
+
+        const hit = resolveSidebarDropTarget(event.payload?.position);
+
+        // 1. Dropped onto the left File Sidebar
+        if (hit.inSidebar) {
+          // If no workspace open yet and a folder was dropped -> open it as workspace
+          if (!workspacePathRef.current) {
+            for (const p of paths) {
+              if (await isDirectoryPath(p)) {
+                setWorkspacePath(p);
+                setSidebarVisible(true);
+                setSidebarTab("files");
+                await refreshTreeRef.current?.(p);
+                showToast(`已打开工作区文件夹`);
+                return;
               }
             }
           }
+
+          // Workspace is open -> copy dragged files/folders right into the hovered folder!
+          if (hit.dirPath) {
+            try {
+              const imported = await importExternalEntries(paths, hit.dirPath);
+              await refreshTreeRef.current?.(workspacePathRef.current);
+              const folderLabel =
+                hit.dirPath.split(/[\\/]/).filter(Boolean).pop() || hit.dirPath;
+              if (imported.length > 0) {
+                showToast(
+                  `已拖入 ${imported.length} 个项目到「${folderLabel}」`
+                );
+                if (imported.length === 1 && MD_EXT_REGEX.test(imported[0])) {
+                  await openFileFromPathRef.current?.(imported[0]);
+                }
+              }
+            } catch (err) {
+              showToast(`拖入文件失败: ${String(err)}`);
+            }
+            return;
+          }
         }
-      );
+
+        // 2. Dropped onto Editor area (or folder dropped when no workspace open)
+        const currentTab = activeTabRef.current;
+        for (const p of paths) {
+          if (await isDirectoryPath(p)) {
+            setWorkspacePath(p);
+            setSidebarVisible(true);
+            setSidebarTab("files");
+            await refreshTreeRef.current?.(p);
+            showToast("已打开拖入的文件夹为工作区");
+            continue;
+          }
+          if (MD_EXT_REGEX.test(p)) {
+            await openFileFromPathRef.current?.(p);
+          } else if (IMAGE_EXT_REGEX.test(p)) {
+            try {
+              const saved = await copyImageToAssets(
+                currentTab?.filePath ?? null,
+                p
+              );
+              if (currentTab?.mode === "wysiwyg") {
+                wysiwygRef.current?.insertImage(saved.relativePath);
+              } else {
+                sourceRef.current?.insertImage(saved.relativePath);
+              }
+              showToast(`已复制图片到 ${saved.relativePath}`);
+            } catch (err) {
+              showToast(`插入图片失败: ${String(err)}`);
+            }
+          }
+        }
+      });
+
+      const prevUnlistenDrop = unlistenDrop;
+      unlistenDrop = () => {
+        prevUnlistenDrop?.();
+        unlistenDragOver?.();
+        unlistenDragLeave?.();
+      };
     })();
 
     return () => {
@@ -614,16 +739,138 @@ export const App: React.FC = () => {
     await refreshTree(folder);
   };
 
-  const handleCreateFile = async (dirPath: string) => {
-    const name = window.prompt("输入新建文件名（自动补全 .md）：", "新笔记.md");
-    if (!name || !name.trim()) return;
+  const rewriteTabsForPathMove = (oldPath: string, newPath: string) => {
+    const oldNorm = oldPath.replace(/[\\/]+$/, "");
+    const oldLower = oldNorm.toLowerCase();
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (!t.filePath) return t;
+        const curLower = t.filePath.toLowerCase();
+        if (curLower === oldLower) {
+          const name =
+            newPath.split(/[\\/]/).filter(Boolean).pop() || t.title;
+          return { ...t, filePath: newPath, title: name };
+        }
+        if (
+          curLower.startsWith(`${oldLower}\\`) ||
+          curLower.startsWith(`${oldLower}/`)
+        ) {
+          const suffix = t.filePath.slice(oldNorm.length);
+          const updatedPath = `${newPath}${suffix}`;
+          return { ...t, filePath: updatedPath };
+        }
+        return t;
+      })
+    );
+  };
+
+  const handleCreateFile = async (dirPath: string, fileName: string) => {
+    if (!fileName.trim()) return;
     try {
-      const createdPath = await createNewFileInDir(dirPath, name.trim());
+      const createdPath = await createNewFileInDir(dirPath, fileName.trim());
       await refreshTree(workspacePath);
       await openFileFromPath(createdPath);
     } catch (err) {
-      showToast(`创建失败: ${String(err)}`);
+      showToast(`创建文件失败: ${String(err)}`);
     }
+  };
+
+  const handleCreateFolder = async (dirPath: string, folderName: string) => {
+    if (!folderName.trim()) return;
+    try {
+      await createNewFolderInDir(dirPath, folderName.trim());
+      await refreshTree(workspacePath);
+      showToast(`已新建文件夹「${folderName.trim()}」`);
+    } catch (err) {
+      showToast(`新建文件夹失败: ${String(err)}`);
+    }
+  };
+
+  const handleRenameEntry = async (oldPath: string, newName: string) => {
+    if (!newName.trim()) return;
+    try {
+      const newPath = await renameFilePath(oldPath, newName.trim());
+      rewriteTabsForPathMove(oldPath, newPath);
+      await refreshTree(workspacePath);
+      showToast(`已重命名为「${newName.trim()}」`);
+    } catch (err) {
+      showToast(`重命名失败: ${String(err)}`);
+    }
+  };
+
+  const handleDeleteEntry = async (
+    targetPath: string,
+    isDir: boolean,
+    name: string
+  ) => {
+    const ok = window.confirm(
+      isDir
+        ? `确定要永久删除文件夹「${name}」及其中的所有文件吗？`
+        : `确定要永久删除文件「${name}」吗？`
+    );
+    if (!ok) return;
+    try {
+      await deleteFilePath(targetPath);
+      const delNorm = targetPath.replace(/[\\/]+$/, "").toLowerCase();
+      setTabs((prev) =>
+        prev.map((t) => {
+          if (!t.filePath) return t;
+          const fl = t.filePath.toLowerCase();
+          if (
+            fl === delNorm ||
+            fl.startsWith(`${delNorm}\\`) ||
+            fl.startsWith(`${delNorm}/`)
+          ) {
+            return { ...t, filePath: null, isDirty: true };
+          }
+          return t;
+        })
+      );
+      await refreshTree(workspacePath);
+      showToast(`已删除「${name}」`);
+    } catch (err) {
+      showToast(`删除失败: ${String(err)}`);
+    }
+  };
+
+  const handleCopyEntry = async (sourcePath: string, targetDir: string) => {
+    try {
+      const dest = await copyEntryToDir(sourcePath, targetDir);
+      const destName = dest.split(/[\\/]/).filter(Boolean).pop() || dest;
+      await refreshTree(workspacePath);
+      showToast(`已复制为「${destName}」`);
+    } catch (err) {
+      showToast(`复制失败: ${String(err)}`);
+    }
+  };
+
+  const handleMoveEntry = async (sourcePath: string, targetDir: string) => {
+    try {
+      const dest = await moveEntryToDir(sourcePath, targetDir);
+      if (dest.toLowerCase() !== sourcePath.toLowerCase()) {
+        rewriteTabsForPathMove(sourcePath, dest);
+        await refreshTree(workspacePath);
+        const destName = dest.split(/[\\/]/).filter(Boolean).pop() || dest;
+        showToast(`已移动「${destName}」`);
+      }
+    } catch (err) {
+      showToast(`移动失败: ${String(err)}`);
+    }
+  };
+
+  const handleRevealInExplorer = async (targetPath: string) => {
+    try {
+      await revealInExplorer(targetPath);
+    } catch (err) {
+      showToast(`打开资源管理器失败: ${String(err)}`);
+    }
+  };
+
+  const handleCopyTextToClipboard = (text: string, label: string) => {
+    navigator.clipboard
+      ?.writeText(text)
+      .then(() => showToast(`已复制${label}`))
+      .catch(() => showToast(`复制${label}失败`));
   };
 
   const handleInsertImage = async () => {
@@ -806,51 +1053,49 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleTemplateAction = (
-    kind:
-      | "new-todo-doc"
-      | "insert-todo-table"
-      | "insert-todo-list"
-      | "insert-priority"
-      | "insert-ddl"
-  ) => {
-    if (kind === "new-todo-doc") {
-      flushActiveTabContent();
-      const content = buildTodoDocumentTemplate();
-      const today = new Date();
-      const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-      const newTab: DocumentTab = {
-        id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        title: `待办事项-${dateStr}.md`,
-        filePath: null,
-        content,
-        isDirty: true,
-        mode: "wysiwyg",
-        isLargeFile: false,
-        sizeBytes: new Blob([content]).size,
-        lineCount: content.split("\n").length,
-        revision: 1,
-      };
-      setTabs((prev) => [...prev, newTab]);
-      setActiveTabId(newTab.id);
-      showToast("已新建待办事项模板（含 DDL 与优先级）");
+  const handleTemplateAction = (templateId: TemplateId) => {
+    const currentMd = readActiveEditorMarkdown();
+    const { title, content } = buildDocumentTemplate(templateId);
+
+    // If current tab is blank, populate it directly; otherwise open a fresh tab
+    if (activeTab && currentMd.trim().length === 0) {
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeTab.id
+            ? {
+                ...t,
+                title: t.filePath ? t.title : title,
+                content,
+                isDirty: true,
+                mode: "wysiwyg",
+                sizeBytes: new Blob([content]).size,
+                lineCount: content.split("\n").length,
+                revision: t.revision + 1,
+                viewAnchor: undefined,
+              }
+            : t
+        )
+      );
+      showToast("已在当前空白文档载入「待办事项与工作排期」模板");
       return;
     }
 
-    const today = new Date();
-    const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-    let snippet = "";
-    if (kind === "insert-todo-table") snippet = buildTodoTableSnippet();
-    else if (kind === "insert-todo-list") snippet = buildTodoChecklistSnippet();
-    else if (kind === "insert-priority") snippet = "[P1] ";
-    else if (kind === "insert-ddl") snippet = `@ddl(${todayStr}) `;
-
-    if (!snippet) return;
-    if (activeTab?.mode === "wysiwyg") {
-      wysiwygRef.current?.insertMarkdownSnippet(snippet);
-    } else {
-      sourceRef.current?.insertMarkdownSnippet(snippet);
-    }
+    flushActiveTabContent();
+    const newTab: DocumentTab = {
+      id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      filePath: null,
+      content,
+      isDirty: true,
+      mode: "wysiwyg",
+      isLargeFile: false,
+      sizeBytes: new Blob([content]).size,
+      lineCount: content.split("\n").length,
+      revision: 1,
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(newTab.id);
+    showToast("已新建「待办事项与工作排期」模板");
   };
 
   // Global keyboard shortcuts
@@ -965,10 +1210,18 @@ export const App: React.FC = () => {
           activeFilePath={activeTab?.filePath ?? null}
           outline={outline}
           searchFocusNonce={searchFocusNonce}
+          externalDropTargetDir={externalDropTargetDir}
           onTabChange={setSidebarTab}
           onOpenFolder={() => void handleOpenFolderDialog()}
           onRefreshTree={() => void refreshTree()}
-          onCreateFile={(dir) => void handleCreateFile(dir)}
+          onCreateFile={handleCreateFile}
+          onCreateFolder={handleCreateFolder}
+          onRenameEntry={handleRenameEntry}
+          onDeleteEntry={handleDeleteEntry}
+          onCopyEntry={handleCopyEntry}
+          onMoveEntry={handleMoveEntry}
+          onRevealInExplorer={handleRevealInExplorer}
+          onCopyTextToClipboard={handleCopyTextToClipboard}
           onOpenFile={(path) => void openFileFromPath(path)}
           onJumpToOutline={handleJumpToOutline}
           onJumpToSearchMatch={(path, line, query) =>

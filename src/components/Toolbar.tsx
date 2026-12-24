@@ -33,10 +33,9 @@ import {
   FileCode,
   LayoutTemplate,
   ListTodo,
-  CalendarClock,
-  Flag,
 } from "lucide-react";
 import type { EditorMode, ThemeId } from "../types/editor";
+import { DOCUMENT_TEMPLATES, type TemplateId } from "../lib/templates";
 
 interface ToolbarProps {
   sidebarVisible: boolean;
@@ -52,9 +51,7 @@ interface ToolbarProps {
   onToggleMode: () => void;
   onFormatAction: (action: string, payload?: unknown) => void;
   onInsertImage: () => void;
-  onTemplateAction: (
-    kind: "new-todo-doc" | "insert-todo-table" | "insert-todo-list" | "insert-priority" | "insert-ddl"
-  ) => void;
+  onTemplateAction: (templateId: TemplateId) => void;
   onOpenFind: () => void;
   onOpenGlobalSearch: () => void;
   onChangeTheme: (theme: ThemeId) => void;
@@ -303,70 +300,30 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             onClick={() =>
               setOpenMenu((m) => (m === "template" ? null : "template"))
             }
-            title="模板与待办组件（含 DDL 与优先级）"
+            title="插入 / 新建模板"
           >
             <LayoutTemplate size={15} />
           </button>
           {openMenu === "template" && (
             <div className="dropdown-menu wide">
-              <div className="dropdown-header">待办事项模板（DDL + 优先级）</div>
-              <button
-                type="button"
-                className="dropdown-item"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onTemplateAction("new-todo-doc");
-                }}
-              >
-                <ListTodo size={14} />
-                <span>新建「待办事项」文档</span>
-              </button>
-              <button
-                type="button"
-                className="dropdown-item"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onTemplateAction("insert-todo-table");
-                }}
-              >
-                <Table size={14} />
-                <span>插入「待办排期表格」</span>
-              </button>
-              <button
-                type="button"
-                className="dropdown-item"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onTemplateAction("insert-todo-list");
-                }}
-              >
-                <CheckSquare size={14} />
-                <span>插入「待办任务清单」</span>
-              </button>
-              <div className="dropdown-sep" />
-              <div className="dropdown-header">快捷插入徽章</div>
-              <button
-                type="button"
-                className="dropdown-item"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onTemplateAction("insert-priority");
-                }}
-              >
-                <Flag size={14} />
-                <span>插入优先级徽章 [P1]</span>
-              </button>
-              <button
-                type="button"
-                className="dropdown-item"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onTemplateAction("insert-ddl");
-                }}
-              >
-                <CalendarClock size={14} />
-                <span>插入截止日期 @ddl(...)</span>
-              </button>
+              <div className="dropdown-header">选择模板</div>
+              {DOCUMENT_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  className="dropdown-item template-item"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onTemplateAction(tpl.id);
+                  }}
+                >
+                  <ListTodo size={15} className="template-item-icon" />
+                  <div className="template-item-text">
+                    <span className="template-item-name">{tpl.name}</span>
+                    <span className="template-item-desc">{tpl.description}</span>
+                  </div>
+                </button>
+              ))}
             </div>
           )}
         </div>
