@@ -231,7 +231,7 @@ function enhanceChunkDom(
     li.prepend(cb);
   });
 
-  // 7. Table column alignments (data-col-aligns) & horizontal scroll wrapper
+  // 7. Table column alignments (data-col-aligns), custom widths (data-col-widths) & horizontal scroll wrapper
   container.querySelectorAll("table").forEach((tbl) => {
     const raw = tbl.getAttribute("data-col-aligns") || "";
     if (raw) {
@@ -244,6 +244,26 @@ function enhanceChunkDom(
           }
         });
       });
+    }
+    const rawWidths = tbl.getAttribute("data-col-widths") || "";
+    if (rawWidths) {
+      const widths = rawWidths
+        .split(",")
+        .map((s) => Math.round(Number(s.trim())))
+        .filter((n) => n >= 36);
+      if (widths.length > 0) {
+        const total = widths.reduce((a, b) => a + b, 0);
+        tbl.setAttribute("data-has-colwidths", "true");
+        (tbl as HTMLElement).style.width = `${total}px`;
+        (tbl as HTMLElement).style.tableLayout = "fixed";
+        const cg = document.createElement("colgroup");
+        widths.forEach((w) => {
+          const col = document.createElement("col");
+          col.style.width = `${w}px`;
+          cg.appendChild(col);
+        });
+        tbl.prepend(cg);
+      }
     }
     if (!tbl.parentElement?.classList.contains("tableWrapper")) {
       const wrap = document.createElement("div");

@@ -17,6 +17,7 @@ import {
   Check,
   Columns3,
   FastForward,
+  RotateCcw,
   Rows3,
   Trash2,
   X,
@@ -173,6 +174,7 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
     const [activeTableAlign, setActiveTableAlign] = useState<
       "left" | "center" | "right" | null
     >(null);
+    const [hasCustomColWidths, setHasCustomColWidths] = useState(false);
     const [cellContextMenu, setCellContextMenu] = useState<{
       x: number;
       y: number;
@@ -209,7 +211,7 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
           lowlight,
           defaultLanguage: null,
         }),
-        TableAligned.configure({ resizable: true }),
+        TableAligned,
         TableRow,
         TableHeaderAligned,
         TableCellAligned,
@@ -373,7 +375,8 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
           const nextInTable = ed.isActive("table");
           setInTable((prev) => (prev === nextInTable ? prev : nextInTable));
           if (nextInTable) {
-            const tblAlign = ed.getAttributes("table")?.tableAlign || null;
+            const tblAttrs = ed.getAttributes("table");
+            const tblAlign = tblAttrs?.tableAlign || null;
             setActiveTableAlign(
               tblAlign === "left" ||
                 tblAlign === "center" ||
@@ -381,8 +384,12 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
                 ? tblAlign
                 : null
             );
+            setHasCustomColWidths(
+              Array.isArray(tblAttrs?.colWidths) && tblAttrs.colWidths.length > 0
+            );
           } else {
             setActiveTableAlign(null);
+            setHasCustomColWidths(false);
           }
 
           if (!typewriterModeRef.current || !scrollContainerRef.current) return;
@@ -882,23 +889,33 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
             setTableBarPos(null);
             return;
           }
-          activeTableElRef.current = tableWrap;
+          const actualTable =
+            (tableWrap.querySelector("table") as HTMLElement | null) ||
+            tableWrap;
+          activeTableElRef.current = actualTable;
 
-          if (observedEl !== tableWrap) {
+          if (observedEl !== actualTable) {
             if (ro && observedEl) ro.unobserve(observedEl);
             if (!ro && typeof ResizeObserver !== "undefined") {
               ro = new ResizeObserver(() => {
                 requestAnimationFrame(updateTableBarPosition);
               });
             }
-            if (ro) ro.observe(tableWrap);
-            observedEl = tableWrap;
+            if (ro) {
+              ro.observe(actualTable);
+              if (actualTable !== tableWrap) ro.observe(tableWrap);
+            }
+            observedEl = actualTable;
           }
 
+          const tblAttrs = editor.getAttributes("table");
+          const nextHasWidths =
+            Array.isArray(tblAttrs?.colWidths) && tblAttrs.colWidths.length > 0;
+          setHasCustomColWidths((prev) =>
+            prev === nextHasWidths ? prev : nextHasWidths
+          );
+
           const canvasRect = pageCanvasRef.current.getBoundingClientRect();
-          const actualTable =
-            (tableWrap.querySelector("table") as HTMLElement | null) ||
-            tableWrap;
           const tableRect = actualTable.getBoundingClientRect();
           const top = Math.round(tableRect.bottom - canvasRect.top + 8);
           const rawCenterX =
@@ -1140,6 +1157,21 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
                   >
                     <AlignRight size={13} />
                   </button>
+                  {hasCustomColWidths && (
+                    <button
+                      type="button"
+                      className="table-bar-btn"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        editor.chain().focus().resetTableColWidths().run();
+                        setHasCustomColWidths(false);
+                      }}
+                      title="恢复所有列为自适应宽度（100% 铺满）"
+                    >
+                      <RotateCcw size={12} />
+                      <span>重置列宽</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="table-bar-divider" />

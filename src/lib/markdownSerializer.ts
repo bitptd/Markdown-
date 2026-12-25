@@ -389,12 +389,24 @@ function serializeTable(table: ProseMirrorNode, indent: string): string {
   const tableAlign = table.attrs.tableAlign
     ? String(table.attrs.tableAlign).toLowerCase()
     : "";
+  const rawWidths = Array.isArray(table.attrs.colWidths)
+    ? (table.attrs.colWidths as number[])
+        .map((w) => Math.max(36, Math.round(Number(w) || 80)))
+        .filter((n) => Number.isFinite(n))
+    : [];
+  const divAttrs: string[] = [];
   if (
     tableAlign === "left" ||
     tableAlign === "center" ||
     tableAlign === "right"
   ) {
-    return `${indent}<div align="${tableAlign}">\n\n${tableMd}\n\n${indent}</div>`;
+    divAttrs.push(`align="${tableAlign}"`);
+  }
+  if (rawWidths.length > 0) {
+    divAttrs.push(`data-col-widths="${rawWidths.join(",")}"`);
+  }
+  if (divAttrs.length > 0) {
+    return `${indent}<div ${divAttrs.join(" ")}>\n\n${tableMd}\n\n${indent}</div>`;
   }
   return tableMd;
 }

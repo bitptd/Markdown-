@@ -325,7 +325,9 @@ function safeHtmlPlugin(md: MarkdownIt) {
     }
   );
 
-  // Block aligned table wrapper: <div align="left|center|right"> ...markdown or html table... </div>
+  // Block aligned / custom-width table wrapper:
+  // <div align="left|center|right" data-col-widths="120,240"> ...table... </div>
+  // or <div data-col-widths="120,240"> ...table... </div>
   md.block.ruler.before(
     "html_block",
     "safe_html_aligned_table_block",
@@ -333,11 +335,11 @@ function safeHtmlPlugin(md: MarkdownIt) {
       const startPos = state.bMarks[startLine] + state.tShift[startLine];
       const maxPos = state.eMarks[startLine];
       const first = state.src.slice(startPos, maxPos).trim();
-      const openMatch =
-        /^<div\b[^>]*\balign\s*=\s*["']?(left|center|right)["']?[^>]*>\s*$/i.exec(
-          first
-        );
-      if (!openMatch) return false;
+      if (!/^<div\b[^>]*>\s*$/i.test(first)) return false;
+
+      const alignMatch = /\balign\s*=\s*["']?(left|center|right)["']?/i.exec(first);
+      const widthsMatch = /\bdata-col-widths\s*=\s*["']?([0-9,\s]+)["']?/i.exec(first);
+      if (!alignMatch && !widthsMatch) return false;
 
       let nextLine = startLine + 1;
       const innerLines: string[] = [];
@@ -355,7 +357,7 @@ function safeHtmlPlugin(md: MarkdownIt) {
 
       if (!foundClose) return false;
       const innerMd = innerLines.join("\n").trim();
-      // Only handle aligned <div> wrappers that actually contain a table
+      // Only handle <div> wrappers that actually contain a table
       if (
         !/^\|.+\|/m.test(innerMd) &&
         !/^<table\b/i.test(innerMd)
@@ -366,7 +368,10 @@ function safeHtmlPlugin(md: MarkdownIt) {
 
       const token = state.push("safe_html_aligned_table", "div", 0);
       token.content = innerMd;
-      token.meta = { align: openMatch[1].toLowerCase() };
+      token.meta = {
+        align: alignMatch ? alignMatch[1].toLowerCase() : "",
+        colWidths: widthsMatch ? widthsMatch[1].replace(/\s+/g, "") : "",
+      };
       state.line = nextLine;
       return true;
     }
@@ -541,12 +546,14 @@ function safeHtmlPlugin(md: MarkdownIt) {
   };
 
   md.renderer.rules.safe_html_aligned_table = (tokens, idx) => {
-    const align = tokens[idx].meta?.align || "center";
+    const align = tokens[idx].meta?.align || "";
+    const colWidths = tokens[idx].meta?.colWidths || "";
     const rendered = md.render(tokens[idx].content);
-    return rendered.replace(
-      /<table\b/i,
-      `<table data-table-align="${escapeHtmlAttr(align)}"`
-    );
+    const attrs: string[] = [];
+    if (align) attrs.push(`data-table-align="${escapeHtmlAttr(align)}"`);
+    if (colWidths) attrs.push(`data-col-widths="${escapeHtmlAttr(colWidths)}"`);
+    if (attrs.length === 0) return rendered;
+    return rendered.replace(/<table\b/i, `<table ${attrs.join(" ")}`);
   };
 
   md.renderer.rules.safe_html_table = (tokens, idx) => {

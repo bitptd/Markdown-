@@ -1,5 +1,5 @@
 import { Extension } from "@tiptap/core";
-import Table, { TableView } from "@tiptap/extension-table";
+import Table from "@tiptap/extension-table";
 import TableCell from "@tiptap/extension-table-cell";
 import TableHeader from "@tiptap/extension-table-header";
 import type { Node as PMNode } from "@tiptap/pm/model";
@@ -12,12 +12,19 @@ import {
   goToNextCell,
   selectedRect,
 } from "@tiptap/pm/tables";
-import type { EditorView, ViewMutationRecord } from "@tiptap/pm/view";
+import type {
+  EditorView,
+  NodeView,
+  ViewMutationRecord,
+} from "@tiptap/pm/view";
 
 let tableUidCounter = 0;
 
 export type ColAlignValue = "left" | "center" | "right" | null;
 export type ColAlignMap = Record<string, "left" | "center" | "right">;
+
+const MIN_COL_WIDTH_PX = 36;
+const RESIZE_HIT_TOLERANCE_PX = 6;
 
 function parseColAlignsAttr(raw: string | null): ColAlignMap {
   if (!raw) return {};
@@ -46,45 +53,128 @@ function serializeColAlignsAttr(map: ColAlignMap | null | undefined): string {
   return arr.join(",");
 }
 
-class AlignedTableView extends TableView {
+function parseColWidthsAttr(raw: string | null): number[] | null {
+  if (!raw) return null;
+  const parts = raw
+    .split(",")
+    .map((s) => Math.round(Number(s.trim())))
+    .filter((n) => Number.isFinite(n) && n >= MIN_COL_WIDTH_PX);
+  return parts.length > 0 ? parts : null;
+}
+
+function serializeColWidthsAttr(widths: number[] | null | undefined): string {
+  if (!Array.isArray(widths) || widths.length === 0) return "";
+  return widths
+    .map((w) => Math.max(MIN_COL_WIDTH_PX, Math.round(Number(w) || 80)))
+    .join(",");
+}
+
+function getTableColumnCount(node: PMNode): number {
+  const firstRow = node.firstChild;
+  if (!firstRow) return 0;
+  let cols = 0;
+  for (let i = 0; i < firstRow.childCount; i++) {
+    cols += Number(firstRow.child(i).attrs.colspan) || 1;
+  }
+  return cols;
+}
+
+interface BorderHit {
+  /** 0 = leftmost outer edge (resizes col 0); 1..colCount = right edge of col (borderIdx - 1) */
+  borderIdx: number;
+  xInWrapper: number;
+}
+
+/**
+ * Custom O(1) Table NodeView:
+ * - Zero horizontal overflow by default (auto-wraps cleanly inside page width)
+ * - Fixes horizontal scrollbar drag jumping back to table start (stops wrapper mousedown propagation)
+ * - Supports dragging ANY vertical border line — including leftmost & rightmost outer edges — to resize columns
+ * - Preserves custom column widths seamlessly when applying whole-table Left / Center / Right alignment
+ * - Renders O(1) scoped CSS column text alignment for instant 2,000+ row table alignment
+ */
+class AlignedTableView implements NodeView {
+  node: PMNode;
+  view: EditorView;
+  getPos: () => number | undefined;
+
+  dom: HTMLDivElement;
+  table: HTMLTableElement;
+  colgroup: HTMLTableColElement;
+  contentDOM: HTMLTableSectionElement;
+
   private uid: string;
   private styleEl: HTMLStyleElement | null = null;
+  private guideEl: HTMLDivElement;
+  private hoverHit: BorderHit | null = null;
+  private isDragging = false;
 
-  constructor(node: PMNode, cellMinWidth: number) {
-    super(node, cellMinWidth);
+  constructor(
+    node: PMNode,
+    view: EditorView,
+    getPos: () => number | undefined
+  ) {
+    this.node = node;
+    this.view = view;
+    this.getPos = getPos;
     this.uid = `tbl-${++tableUidCounter}`;
+
+    this.dom = document.createElement("div");
+    this.dom.className = "tableWrapper";
     this.dom.setAttribute("data-tbl-uid", this.uid);
+
+    this.table = document.createElement("table");
+    this.colgroup = document.createElement("colgroup") as unknown as HTMLTableColElement;
+    this.contentDOM = document.createElement("tbody");
+    this.table.appendChild(this.colgroup);
+    this.table.appendChild(this.contentDOM);
+    this.dom.appendChild(this.table);
+
+    this.guideEl = document.createElement("div");
+    this.guideEl.className = "table-col-resize-guide";
+    this.dom.appendChild(this.guideEl);
+
     this.syncTableAlign(node);
     this.syncColAligns(node);
+    this.syncColWidths(node);
+
+    this.dom.addEventListener("mousedown", this.handleWrapperMouseDown);
+    this.dom.addEventListener("mousemove", this.handleMouseMove);
+    this.dom.addEventListener("mouseleave", this.handleMouseLeave);
   }
 
   update(node: PMNode): boolean {
-    const ok = super.update(node);
-    if (ok) {
-      this.syncTableAlign(node);
-      this.syncColAligns(node);
+    if (node.type !== this.node.type) return false;
+    this.node = node;
+    this.syncTableAlign(node);
+    this.syncColAligns(node);
+    if (!this.isDragging) {
+      this.syncColWidths(node);
     }
-    return ok;
+    return true;
+  }
+
+  destroy(): void {
+    this.dom.removeEventListener("mousedown", this.handleWrapperMouseDown);
+    this.dom.removeEventListener("mousemove", this.handleMouseMove);
+    this.dom.removeEventListener("mouseleave", this.handleMouseLeave);
   }
 
   ignoreMutation(mutation: ViewMutationRecord): boolean {
+    if (mutation.type === "selection") return false;
     if (
-      mutation.type === "attributes" &&
-      "attributeName" in mutation &&
-      (mutation.attributeName === "data-table-align" ||
-        mutation.attributeName === "data-tbl-uid" ||
-        mutation.attributeName === "data-col-aligns")
+      mutation.target === this.dom ||
+      mutation.target === this.table ||
+      mutation.target === this.colgroup ||
+      mutation.target === this.guideEl ||
+      this.colgroup.contains(mutation.target as Node) ||
+      (this.styleEl &&
+        (mutation.target === this.styleEl ||
+          this.styleEl.contains(mutation.target as Node)))
     ) {
       return true;
     }
-    if (
-      this.styleEl &&
-      (mutation.target === this.styleEl ||
-        this.styleEl.contains(mutation.target as Node))
-    ) {
-      return true;
-    }
-    return super.ignoreMutation(mutation);
+    return false;
   }
 
   private syncTableAlign(node: PMNode) {
@@ -97,6 +187,261 @@ class AlignedTableView extends TableView {
       this.table.removeAttribute("data-table-align");
     }
   }
+
+  private syncColWidths(node: PMNode) {
+    const colCount = getTableColumnCount(node);
+    const rawWidths = node.attrs.colWidths as number[] | null;
+
+    if (!Array.isArray(rawWidths) || rawWidths.length === 0 || colCount <= 0) {
+      this.table.removeAttribute("data-has-colwidths");
+      this.table.style.width = "";
+      this.table.style.minWidth = "";
+      this.table.style.tableLayout = "";
+      while (this.colgroup.firstChild) {
+        this.colgroup.removeChild(this.colgroup.firstChild);
+      }
+      return;
+    }
+
+    const normalized: number[] = [];
+    for (let i = 0; i < colCount; i++) {
+      const w = rawWidths[i];
+      normalized.push(
+        typeof w === "number" && Number.isFinite(w) && w >= MIN_COL_WIDTH_PX
+          ? Math.round(w)
+          : 120
+      );
+    }
+    this.applyDomColWidths(normalized);
+  }
+
+  private applyDomColWidths(widths: number[]) {
+    this.table.setAttribute("data-has-colwidths", "true");
+    let total = 0;
+    let nextDOM = this.colgroup.firstChild as HTMLElement | null;
+
+    for (let i = 0; i < widths.length; i++) {
+      const w = Math.max(MIN_COL_WIDTH_PX, Math.round(widths[i]));
+      total += w;
+      const cssW = `${w}px`;
+      if (!nextDOM) {
+        const col = document.createElement("col");
+        col.style.width = cssW;
+        this.colgroup.appendChild(col);
+      } else {
+        if (nextDOM.style.width !== cssW) {
+          nextDOM.style.width = cssW;
+        }
+        nextDOM = nextDOM.nextSibling as HTMLElement | null;
+      }
+    }
+    while (nextDOM) {
+      const after = nextDOM.nextSibling as HTMLElement | null;
+      nextDOM.remove();
+      nextDOM = after;
+    }
+
+    this.table.style.tableLayout = "fixed";
+    this.table.style.width = `${total}px`;
+    this.table.style.minWidth = `${total}px`;
+  }
+
+  private measureCurrentColWidths(): number[] {
+    const firstRow = this.contentDOM.querySelector("tr");
+    if (!firstRow) return [];
+    const widths: number[] = [];
+    Array.from(firstRow.children).forEach((el) => {
+      const cell = el as HTMLElement;
+      const colspan = Math.max(1, Number(cell.getAttribute("colspan")) || 1);
+      const rectW = cell.getBoundingClientRect().width;
+      const perCol = Math.max(MIN_COL_WIDTH_PX, Math.round(rectW / colspan));
+      for (let i = 0; i < colspan; i++) {
+        widths.push(perCol);
+      }
+    });
+    return widths;
+  }
+
+  private detectBorderHit(clientX: number, clientY: number): BorderHit | null {
+    const tableRect = this.table.getBoundingClientRect();
+    if (
+      clientY < tableRect.top - 2 ||
+      clientY > tableRect.bottom + 2 ||
+      clientX < tableRect.left - RESIZE_HIT_TOLERANCE_PX ||
+      clientX > tableRect.right + RESIZE_HIT_TOLERANCE_PX
+    ) {
+      return null;
+    }
+
+    const firstRow = this.contentDOM.querySelector("tr");
+    if (!firstRow) return null;
+    const cells = Array.from(firstRow.children) as HTMLElement[];
+    if (cells.length === 0) return null;
+
+    const wrapperRect = this.dom.getBoundingClientRect();
+
+    // Check leftmost outer border (borderIdx = 0 -> resizes col 0!)
+    const firstRect = cells[0].getBoundingClientRect();
+    if (Math.abs(clientX - firstRect.left) <= RESIZE_HIT_TOLERANCE_PX) {
+      return {
+        borderIdx: 0,
+        xInWrapper: firstRect.left - wrapperRect.left + this.dom.scrollLeft,
+      };
+    }
+
+    // Check every column's right border (1 .. colCount, including rightmost outer border!)
+    let colCursor = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const colspan = Math.max(
+        1,
+        Number(cells[i].getAttribute("colspan")) || 1
+      );
+      colCursor += colspan;
+      const rect = cells[i].getBoundingClientRect();
+      if (Math.abs(clientX - rect.right) <= RESIZE_HIT_TOLERANCE_PX) {
+        return {
+          borderIdx: colCursor,
+          xInWrapper: rect.right - wrapperRect.left + this.dom.scrollLeft,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  private showGuide(xInWrapper: number, dragging: boolean) {
+    const tableRect = this.table.getBoundingClientRect();
+    const clampedX = Math.max(
+      1,
+      Math.min(Math.max(1, this.dom.scrollWidth - 2), Math.round(xInWrapper))
+    );
+    this.guideEl.style.display = "block";
+    this.guideEl.style.left = `${clampedX}px`;
+    this.guideEl.style.height = `${Math.round(tableRect.height)}px`;
+    this.guideEl.classList.toggle("is-dragging", dragging);
+  }
+
+  private hideGuide() {
+    this.guideEl.style.display = "none";
+    this.guideEl.classList.remove("is-dragging");
+    this.dom.style.cursor = "";
+  }
+
+  private handleMouseMove = (e: MouseEvent) => {
+    if (this.isDragging || !this.view.editable) return;
+    const hit = this.detectBorderHit(e.clientX, e.clientY);
+    this.hoverHit = hit;
+    if (hit) {
+      this.dom.style.cursor = "col-resize";
+      this.showGuide(hit.xInWrapper, false);
+    } else {
+      this.hideGuide();
+    }
+  };
+
+  private handleMouseLeave = () => {
+    if (this.isDragging) return;
+    this.hoverHit = null;
+    this.hideGuide();
+  };
+
+  private handleWrapperMouseDown = (e: MouseEvent) => {
+    // 1. Prevent clicking/dragging the horizontal scrollbar on .tableWrapper from jumping
+    //    ProseMirror's cursor back to the top-left of the table!
+    if (e.target === this.dom) {
+      const hit = this.view.editable
+        ? this.detectBorderHit(e.clientX, e.clientY)
+        : null;
+      if (!hit) {
+        e.stopPropagation();
+        return;
+      }
+    }
+
+    if (e.button !== 0 || !this.view.editable) return;
+
+    const hit = this.hoverHit || this.detectBorderHit(e.clientX, e.clientY);
+    if (!hit) return;
+
+    const startWidths = this.measureCurrentColWidths();
+    if (startWidths.length === 0) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    this.isDragging = true;
+    const startX = e.clientX;
+    const borderIdx = hit.borderIdx;
+    let latestWidths = [...startWidths];
+    this.showGuide(hit.xInWrapper, true);
+    document.body.style.cursor = "col-resize";
+
+    const updateGuideFromLiveBorder = () => {
+      const firstRow = this.contentDOM.querySelector("tr");
+      if (!firstRow) return;
+      const cells = Array.from(firstRow.children) as HTMLElement[];
+      const wrapperRect = this.dom.getBoundingClientRect();
+      if (borderIdx === 0 && cells[0]) {
+        const r = cells[0].getBoundingClientRect();
+        this.showGuide(r.left - wrapperRect.left + this.dom.scrollLeft, true);
+      } else {
+        let colCursor = 0;
+        for (const c of cells) {
+          colCursor += Math.max(1, Number(c.getAttribute("colspan")) || 1);
+          if (colCursor >= borderIdx) {
+            const r = c.getBoundingClientRect();
+            this.showGuide(
+              r.right - wrapperRect.left + this.dom.scrollLeft,
+              true
+            );
+            break;
+          }
+        }
+      }
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const next = [...startWidths];
+      if (borderIdx === 0) {
+        // Dragging leftmost outer edge: drag left widens col 0, drag right narrows col 0
+        next[0] = Math.max(MIN_COL_WIDTH_PX, Math.round(startWidths[0] - dx));
+      } else {
+        const targetCol = Math.min(next.length - 1, borderIdx - 1);
+        next[targetCol] = Math.max(
+          MIN_COL_WIDTH_PX,
+          Math.round(startWidths[targetCol] + dx)
+        );
+      }
+      latestWidths = next;
+      this.applyDomColWidths(next);
+      updateGuideFromLiveBorder();
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      this.isDragging = false;
+      document.body.style.cursor = "";
+      this.hideGuide();
+
+      // Commit column widths in ONE O(1) ProseMirror transaction on the table node!
+      const pos = this.getPos();
+      if (typeof pos === "number") {
+        const currentNode = this.view.state.doc.nodeAt(pos);
+        if (currentNode && currentNode.type === this.node.type) {
+          const tr = this.view.state.tr.setNodeMarkup(pos, undefined, {
+            ...currentNode.attrs,
+            colWidths: latestWidths,
+          });
+          this.view.dispatch(tr);
+        }
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   /**
    * O(1) column alignment rendering: updates a tiny scoped <style> rule per aligned column
@@ -137,9 +482,14 @@ export const TableAligned = Table.extend({
   addOptions() {
     return {
       ...this.parent?.(),
-      resizable: true,
-      View: AlignedTableView,
+      // Use our own O(1) all-border AlignedTableView resizer instead of prosemirror-tables' columnResizing
+      resizable: false,
     };
+  },
+
+  addNodeView() {
+    return ({ node, view, getPos }) =>
+      new AlignedTableView(node, view, getPos as () => number | undefined);
   },
 
   addAttributes() {
@@ -167,6 +517,17 @@ export const TableAligned = Table.extend({
             attrs.colAligns as ColAlignMap
           );
           return serialized ? { "data-col-aligns": serialized } : {};
+        },
+      },
+      colWidths: {
+        default: null,
+        parseHTML: (el) =>
+          parseColWidthsAttr(el.getAttribute("data-col-widths")),
+        renderHTML: (attrs) => {
+          const serialized = serializeColWidthsAttr(
+            attrs.colWidths as number[] | null
+          );
+          return serialized ? { "data-col-widths": serialized } : {};
         },
       },
     };
@@ -361,6 +722,7 @@ declare module "@tiptap/core" {
   interface Commands<ReturnType> {
     tableExcelNavigation: {
       setTableAlign: (align: "left" | "center" | "right" | null) => ReturnType;
+      resetTableColWidths: () => ReturnType;
       setCellTextAlign: (align: "left" | "center" | "right" | null) => ReturnType;
       setColumnTextAlign: (align: "left" | "center" | "right" | null) => ReturnType;
     };
@@ -389,6 +751,21 @@ export const TableExcelNavigation = Extension.create({
             tr.setNodeMarkup(loc.tablePos, undefined, {
               ...loc.table.attrs,
               tableAlign: align,
+            });
+            dispatch(tr);
+          }
+          return true;
+        },
+
+      resetTableColWidths:
+        () =>
+        ({ state, tr, dispatch }) => {
+          const loc = getCellLocation(state);
+          if (!loc) return false;
+          if (dispatch) {
+            tr.setNodeMarkup(loc.tablePos, undefined, {
+              ...loc.table.attrs,
+              colWidths: null,
             });
             dispatch(tr);
           }

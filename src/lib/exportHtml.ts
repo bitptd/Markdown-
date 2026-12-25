@@ -289,22 +289,42 @@ export async function buildStandaloneHtml(params: {
     }
   });
 
-  // Apply O(1) table column alignments (data-col-aligns) to exported HTML tables
-  container.querySelectorAll("table[data-col-aligns]").forEach((tbl) => {
-    const raw = tbl.getAttribute("data-col-aligns") || "";
-    const aligns = raw.split(",").map((s) => s.trim().toLowerCase());
-    tbl.querySelectorAll("tr").forEach((tr) => {
-      Array.from(tr.children).forEach((cell, idx) => {
-        const a = aligns[idx];
-        if (
-          (a === "left" || a === "center" || a === "right") &&
-          !cell.getAttribute("data-align") &&
-          !(cell as HTMLElement).style.textAlign
-        ) {
-          (cell as HTMLElement).style.textAlign = a;
-        }
+  // Apply O(1) table column alignments (data-col-aligns) & custom column widths (data-col-widths)
+  container.querySelectorAll("table[data-col-aligns], table[data-col-widths]").forEach((tbl) => {
+    const rawAligns = tbl.getAttribute("data-col-aligns") || "";
+    const aligns = rawAligns ? rawAligns.split(",").map((s) => s.trim().toLowerCase()) : [];
+    const rawWidths = tbl.getAttribute("data-col-widths") || "";
+    const widths = rawWidths
+      ? rawWidths.split(",").map((s) => Math.round(Number(s.trim()))).filter((n) => n >= 36)
+      : [];
+
+    if (widths.length > 0) {
+      const total = widths.reduce((a, b) => a + b, 0);
+      (tbl as HTMLElement).style.width = `${total}px`;
+      (tbl as HTMLElement).style.tableLayout = "fixed";
+      const cg = document.createElement("colgroup");
+      widths.forEach((w) => {
+        const col = document.createElement("col");
+        col.style.width = `${w}px`;
+        cg.appendChild(col);
       });
-    });
+      tbl.prepend(cg);
+    }
+
+    if (aligns.length > 0) {
+      tbl.querySelectorAll("tr").forEach((tr) => {
+        Array.from(tr.children).forEach((cell, idx) => {
+          const a = aligns[idx];
+          if (
+            (a === "left" || a === "center" || a === "right") &&
+            !cell.getAttribute("data-align") &&
+            !(cell as HTMLElement).style.textAlign
+          ) {
+            (cell as HTMLElement).style.textAlign = a;
+          }
+        });
+      });
+    }
   });
 
   // Render task list checkboxes neatly
@@ -413,12 +433,12 @@ export async function buildStandaloneHtml(params: {
   .priority-p2 { background: rgba(37, 99, 235, 0.14); color: #2563eb; }
   .priority-p3 { background: rgba(100, 116, 139, 0.15); color: #64748b; }
   .ddl-export { display: inline-block; padding: 1px 7px; border-radius: 5px; font-size: 0.82em; background: rgba(9, 105, 218, 0.1); color: ${v.accent}; font-family: Consolas, monospace; }
-  table { border-collapse: collapse; width: 100%; margin: 1.2em 0; }
-  table[data-table-align] { width: auto; }
+  table { border-collapse: collapse; width: 100%; max-width: 100%; margin: 1.2em 0; }
+  table[data-table-align]:not([data-col-widths]) { width: auto; max-width: 100%; }
   table[data-table-align="left"] { margin-left: 0; margin-right: auto; }
   table[data-table-align="center"] { margin-left: auto; margin-right: auto; }
   table[data-table-align="right"] { margin-left: auto; margin-right: 0; }
-  th, td { border: 1px solid ${v.border}; padding: 8px 12px; }
+  th, td { border: 1px solid ${v.border}; padding: 8px 10px; vertical-align: middle; word-break: break-word; overflow-wrap: anywhere; }
   th { background: ${v.codeBg}; font-weight: 600; }
   img { max-width: 100%; border-radius: 6px; }
   hr { border: none; border-top: 1px solid ${v.border}; margin: 2em 0; }
